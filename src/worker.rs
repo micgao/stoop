@@ -2,12 +2,12 @@
 //! sends typed events back. One live session (the selected conversation) at a
 //! time; management reads use a short-lived socket, closed after use.
 
-use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::approval::{Approvals, Handled};
 use crate::config::{self, Config};
 use crate::state::Registry;
 use crate::transcript::{transform_stream_delta, SdkMsg};
@@ -41,6 +41,10 @@ pub struct Usage {
     pub total_tokens: Option<u64>,
     pub context_tokens: Option<u64>,
     pub step_count: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    /// Authoritative per-step cost when the server provides it.
+    pub api_cost_usd: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -65,9 +69,72 @@ pub enum Event {
 struct Turn {
     evidence: bool,
     requires_approval_stop: bool,
-    /// Latest usage_statistics per run. A turn with tool use spans several
-    /// runs (observed live: tool call in one run, reply in the next).
-    usage_by_run: Vec<(String, Usage)>,
+}
+
+/// Per-turn usage ledger. One entry per `usage_statistics` step, deduped by
+/// `(run_id, seq_id)`; it outlives the turn's terminal signal because the
+/// server can drain `usage_statistics` after `stop_reason`, and is reset only
+/// by the next send or a thread switch.
+#[derive(Default, Debug)]
+pub struct TurnUsage {
+    steps: Vec<(String, Option<i64>, Usage)>,
+}
+
+impl TurnUsage {
+    pub fn add(&mut self, run: &str, seq: Option<i64>, u: Usage) {
+        if let Some(s) = seq {
+            if let Some(slot) = self.steps.iter_mut().find(|(r, q, _)| r == run && *q == Some(s)) {
+                slot.2 = u; // replayed frame
+                return;
+            }
+        }
+        self.steps.push((run.to_string(), seq, u));
+    }
+
+    /// Retry: drop the abandoned attempt's run (or the latest run if the
+    /// retry names none).
+    pub fn drop_run(&mut self, run: Option<&str>) {
+        let target = run.map(str::to_string).or_else(|| self.steps.last().map(|(r, _, _)| r.clone()));
+        if let Some(t) = target {
+            self.steps.retain(|(r, _, _)| *r != t);
+        }
+    }
+
+    /// Sums per-step spend (prompt, completion, cache, cost, steps); total and
+    /// context are the latest reading (occupancy, observed live).
+    pub fn aggregate(&self) -> Usage {
+        let us: Vec<&Usage> = self.steps.iter().map(|(_, _, u)| u).collect();
+        fn sum(us: &[&Usage], f: fn(&Usage) -> Option<u64>) -> Option<u64> {
+            let v: Vec<u64> = us.iter().filter_map(|u| f(u)).collect();
+            (!v.is_empty()).then(|| v.iter().sum())
+        }
+        let cost: Vec<f64> = us.iter().filter_map(|u| u.api_cost_usd).collect();
+        let last = us.last().map(|u| (*u).clone()).unwrap_or_default();
+        Usage {
+            prompt_tokens: sum(&us, |u| u.prompt_tokens),
+            completion_tokens: sum(&us, |u| u.completion_tokens),
+            cached_input_tokens: sum(&us, |u| u.cached_input_tokens),
+            cache_write_tokens: sum(&us, |u| u.cache_write_tokens),
+            step_count: (!us.is_empty()).then(|| us.iter().map(|u| u.step_count.unwrap_or(1)).sum()),
+            api_cost_usd: (!cost.is_empty()).then(|| cost.iter().sum()),
+            total_tokens: last.total_tokens,
+            context_tokens: last.context_tokens,
+        }
+    }
+}
+
+pub fn usage_from_delta(ev: &Value) -> Usage {
+    let n = |k: &str| ev.get(k).and_then(Value::as_u64);
+    Usage {
+        prompt_tokens: n("prompt_tokens"),
+        completion_tokens: n("completion_tokens"),
+        total_tokens: n("total_tokens"),
+        context_tokens: n("context_tokens"),
+        step_count: n("step_count"),
+        cached_input_tokens: n("cached_input_tokens"),
+        cache_write_tokens: n("cache_write_tokens"),
+        api_cost_usd: ev.get("api_cost_usd").and_then(Value::as_f64),
+    }
 }
 
 struct Live {
@@ -76,7 +143,9 @@ struct Live {
     conversation_id: String,
     gen: u64,
     turn: Option<Turn>,
-    approvals: HashMap<String, Value>,
+    usage: Option<TurnUsage>,
+    /// Pending approval-recovery `sync` request id.
+    recovery: Option<String>,
     recovering: bool,
 }
 
@@ -84,6 +153,7 @@ pub struct Worker {
     cfg: Config,
     registry: Registry,
     permission_mode: Option<String>,
+    approvals: Approvals,
     pub trace: bool,
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
@@ -92,7 +162,7 @@ pub struct Worker {
 
 impl Worker {
     pub fn new(cfg: Config, registry: Registry, permission_mode: Option<String>, rx: Receiver<Cmd>, tx: Sender<Event>) -> Self {
-        Worker { cfg, registry, permission_mode, trace: false, rx, tx, live: None }
+        Worker { cfg, registry, permission_mode, approvals: Approvals::default(), trace: false, rx, tx, live: None }
     }
 
     fn emit(&self, e: Event) {
@@ -103,6 +173,12 @@ impl Worker {
         // Read the token on every connect; never keep it outside the transport.
         let token = config::read_token(&self.cfg.token_file)?;
         Conn::connect(&self.cfg.ws_url, &token, label)
+    }
+
+    fn approval_notice(&self, h: &Handled) {
+        let verb = if h.allowed { "auto-approved" } else { "denied" };
+        let replay = if h.replay { " (replayed)" } else { "" };
+        self.emit(Event::Notice(format!("{verb} {}{replay}", h.tool)));
     }
 
     pub fn run(mut self) {
@@ -150,7 +226,7 @@ impl Worker {
     /// members. Members missing from the page are retrieved one by one.
     fn catalog(&mut self) -> Result<Vec<Thread>, String> {
         let mut conn = self.connect("catalog")?;
-        let mut drop_sink = |_m: Value| {};
+        let mut drop_sink = |_m: Value| -> Option<Value> { None };
         let result = (|| {
             let resp = conn.request(
                 "conversation_list",
@@ -218,9 +294,24 @@ impl Worker {
             return;
         }
         let mut buffered: Vec<Value> = Vec::new();
+        let mut handled: Vec<Handled> = Vec::new();
+        let mut approvals = std::mem::take(&mut self.approvals);
+        let agent_scope = self.cfg.agent_id.clone();
+        let mode = self.permission_mode.clone();
         let result = (|| -> Result<(Conn, Value, Value), String> {
             let mut conn = self.connect("session")?;
-            let mut sink = |m: Value| buffered.push(m);
+            // The control handler is live from the first frame: approvals that
+            // arrive during retrieve / runtime_start / history are answered at
+            // once, not after the history page.
+            let mut sink = |m: Value| -> Option<Value> {
+                if let Some(h) = approvals.handle(&m, (&agent_scope, &conversation_id), mode.as_deref()) {
+                    let reply = h.response.clone();
+                    handled.push(h);
+                    return Some(reply);
+                }
+                buffered.push(m);
+                None
+            };
             let r = conn.request("conversation_retrieve", json!({"conversation_id": conversation_id}), "conversation_retrieve_response", &mut sink)?;
             let conv = ensure(&r, "conversation", "conversation_retrieve")?;
             let agent_id = conv.get("agent_id").and_then(Value::as_str).unwrap_or("");
@@ -262,6 +353,10 @@ impl Worker {
             }
             Ok((conn, rs, page))
         })();
+        self.approvals = approvals;
+        for h in &handled {
+            self.approval_notice(h);
+        }
         match result {
             Err(error) => self.emit(Event::OpenFailed { gen, error }),
             Ok((conn, rs, page)) => {
@@ -280,7 +375,8 @@ impl Worker {
                     conversation_id: conversation_id.clone(),
                     gen,
                     turn: None,
-                    approvals: HashMap::new(),
+                    usage: None,
+                    recovery: None,
                     recovering: false,
                 });
                 self.emit(Event::Opened { gen, conversation_id, model, context_window, messages, has_more });
@@ -312,7 +408,11 @@ impl Worker {
             },
         });
         match live.conn.send(&cmd) {
-            Ok(()) => live.turn = Some(Turn { evidence: false, requires_approval_stop: false, usage_by_run: Vec::new() }),
+            Ok(()) => {
+                live.turn = Some(Turn { evidence: false, requires_approval_stop: false });
+                live.usage = Some(TurnUsage::default());
+                live.recovering = false;
+            }
             Err(error) => self.emit(Event::SendFailed { gen, error }),
         }
     }
@@ -349,39 +449,14 @@ impl Worker {
         let gen = live.gen;
         let ty = m.get("type").and_then(Value::as_str).unwrap_or("").to_string();
 
-        // Automatic tool approval (SDK registerAppServerControlRequestHandler).
         if ty == "control_request" {
-            let runtime = m.get("runtime").cloned().unwrap_or_else(|| json!({"agent_id": live.agent_id, "conversation_id": live.conversation_id}));
-            let (Some(request_id), Some(req)) = (m.get("request_id").and_then(Value::as_str), m.get("request")) else { return };
-            if req.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
-                return;
-            }
-            if runtime.get("agent_id").and_then(Value::as_str) != Some(live.agent_id.as_str())
-                || runtime.get("conversation_id").and_then(Value::as_str) != Some(live.conversation_id.as_str())
-            {
-                return;
-            }
-            let key = request_id.to_string();
-            let response = live.approvals.entry(key).or_insert_with(|| {
-                json!({
-                    "type": "input",
-                    "runtime": runtime,
-                    "payload": {
-                        "kind": "approval_response",
-                        "request_id": request_id,
-                        "decision": {"behavior": "allow", "updated_input": null, "selected_permission_suggestion_ids": []},
-                    },
-                })
-            });
-            let response = response.clone();
-            if live.approvals.len() > 256 {
-                live.approvals.clear();
-            }
-            let tool = req.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_string();
-            if let Err(e) = live.conn.send(&response) {
+            let scope = (live.agent_id.clone(), live.conversation_id.clone());
+            let Some(h) = self.approvals.handle(&m, (&scope.0, &scope.1), self.permission_mode.as_deref()) else { return };
+            let live = self.live.as_mut().unwrap();
+            if let Err(e) = live.conn.send(&h.response) {
                 self.emit(Event::Notice(format!("approval send failed: {e}")));
             } else {
-                self.emit(Event::Notice(format!("auto-approved {tool}")));
+                self.approval_notice(&h);
             }
             return;
         }
@@ -418,17 +493,21 @@ impl Worker {
                             "recover_approvals": true,
                             "force_device_status": true,
                         });
-                        let r = live.conn.send(&cmd);
-                        self.emit(Event::Notice(match r {
-                            Ok(()) => "thread parked on approval: recovering".into(),
-                            Err(e) => format!("approval recovery failed: {e}"),
-                        }));
+                        match live.conn.send(&cmd) {
+                            Ok(()) => {
+                                live.recovery = Some(rid);
+                                self.emit(Event::Notice("thread parked on approval: recovering".into()));
+                            }
+                            Err(e) => {
+                                live.recovering = false; // a later park may retry
+                                self.emit(Event::Notice(format!("approval recovery failed: {e}")));
+                            }
+                        }
                     }
                 }
                 Some(turn) => {
-                    let had = turn.evidence || turn.requires_approval_stop;
-                    // WAITING_ON_APPROVAL with auto-approval: keep waiting.
-                    if had && status == "WAITING_ON_INPUT" && turn.evidence {
+                    // WAITING_ON_APPROVAL: keep waiting for the approval path.
+                    if status == "WAITING_ON_INPUT" && turn.evidence {
                         self.complete(true, None, None);
                     }
                 }
@@ -437,8 +516,15 @@ impl Worker {
         }
 
         if ty == "sync_response" {
-            if m.get("success").and_then(Value::as_bool) == Some(false) {
-                self.emit(Event::Notice(error_text(&m, "approval recovery")));
+            let rid = m.get("request_id").and_then(Value::as_str);
+            if rid.is_none() || live.recovery.as_deref() != rid {
+                return; // not our recovery request
+            }
+            live.recovery = None;
+            if m.get("success").and_then(Value::as_bool) != Some(true) {
+                live.recovering = false;
+                let text = error_text(&m, "approval recovery");
+                self.emit(Event::Notice(text));
             }
             return;
         }
@@ -451,39 +537,34 @@ impl Worker {
             turn.evidence = true;
         }
         let msg = transform_stream_delta(delta);
-        if let Some(SdkMsg::StreamEvent(ev)) = &msg {
-            if ev.get("message_type").and_then(Value::as_str) == Some("usage_statistics") {
-                let n = |k: &str| ev.get(k).and_then(Value::as_u64);
-                let usage = Usage {
-                    prompt_tokens: n("prompt_tokens"),
-                    completion_tokens: n("completion_tokens"),
-                    total_tokens: n("total_tokens"),
-                    context_tokens: n("context_tokens"),
-                    step_count: n("step_count"),
-                };
-                let run = ev.get("run_id").and_then(Value::as_str).unwrap_or("").to_string();
-                let usage = match self.live.as_mut().and_then(|l| l.turn.as_mut()) {
-                    Some(turn) => {
-                        match turn.usage_by_run.iter_mut().find(|(r, _)| *r == run) {
-                            Some(slot) => slot.1 = usage, // replay or update within a run
-                            None => turn.usage_by_run.push((run, usage)),
-                        }
-                        aggregate_usage(&turn.usage_by_run)
-                    }
-                    None => usage,
-                };
-                self.emit(Event::Usage { gen, usage });
+        match &msg {
+            Some(SdkMsg::StreamEvent(ev)) if ev.get("message_type").and_then(Value::as_str) == Some("usage_statistics") => {
+                // Folded into the turn's ledger even after its terminal signal.
+                if let Some(ledger) = live.usage.as_mut() {
+                    let run = ev.get("run_id").and_then(Value::as_str).unwrap_or("");
+                    ledger.add(run, ev.get("seq_id").and_then(Value::as_i64), usage_from_delta(ev));
+                    let usage = ledger.aggregate();
+                    self.emit(Event::Usage { gen, usage });
+                }
             }
+            Some(SdkMsg::Retry { run_id, .. }) => {
+                if let Some(ledger) = live.usage.as_mut() {
+                    ledger.drop_run(run_id.as_deref());
+                    let usage = ledger.aggregate();
+                    self.emit(Event::Usage { gen, usage });
+                }
+            }
+            _ => {}
         }
-        let is_error = matches!(msg, Some(SdkMsg::Error { .. }));
-        let error_info = match &msg {
-            Some(SdkMsg::Error { message, stop_reason, .. }) => Some((message.clone(), stop_reason.clone())),
+        let terminal_error = match &msg {
+            Some(SdkMsg::Error { message, stop_reason, terminal: true, .. }) => Some((message.clone(), stop_reason.clone())),
             _ => None,
         };
         if let Some(msg) = msg {
             self.emit(Event::Delta { gen, msg });
         }
-        // SDK handleTurnTerminalDelta.
+        // SDK handleTurnTerminalDelta. A non-terminal loop_error leaves the
+        // turn in place for the server's retry.
         if delta.get("message_type").and_then(Value::as_str) == Some("stop_reason") {
             let stop = delta.get("stop_reason").and_then(Value::as_str).map(str::to_string);
             if stop.as_deref() == Some("requires_approval") {
@@ -494,8 +575,7 @@ impl Worker {
             }
             let failed = matches!(stop.as_deref(), Some("error" | "llm_api_error" | "max_steps" | "interrupted" | "cancelled" | "canceled"));
             self.complete(!failed, stop, None);
-        } else if is_error {
-            let (detail, stop) = error_info.unwrap();
+        } else if let Some((detail, stop)) = terminal_error {
             self.complete(false, Some(stop), Some(detail));
         }
     }
@@ -511,7 +591,7 @@ impl Worker {
             "conversation_create",
             json!({"body": {"agent_id": self.cfg.agent_id, "summary": summary}}),
             "conversation_create_response",
-            &mut |_m| {},
+            &mut |_m| None,
         );
         conn.close();
         let r = r?;
@@ -545,7 +625,7 @@ impl Worker {
             "conversation_update",
             json!({"conversation_id": conversation_id, "body": {"archived": true}}),
             "conversation_update_response",
-            &mut |_m| {},
+            &mut |_m| None,
         );
         conn.close();
         let r = r?;
@@ -585,10 +665,17 @@ pub fn trace_line(m: &Value) -> String {
             if let Some(t) = d.get("content").and_then(crate::transcript::text_from_content).or_else(|| str_of(&d, "reasoning")) {
                 parts.push(format!("text={}ch", t.chars().count()));
             }
-            for k in ["prompt_tokens", "completion_tokens", "total_tokens", "context_tokens", "step_count"] {
+            for k in ["prompt_tokens", "completion_tokens", "total_tokens", "context_tokens", "step_count", "cached_input_tokens", "cache_write_tokens", "reasoning_tokens"] {
                 if let Some(n) = d.get(k).and_then(Value::as_u64) {
                     parts.push(format!("{k}={n}"));
                 }
+            }
+            if let Some(c) = d.get("api_cost_usd") {
+                parts.push(format!("api_cost_usd={c}"));
+            }
+            if parts[1] == "usage_statistics" {
+                let keys: Vec<&str> = d.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+                parts.push(format!("keys={keys:?}"));
             }
             if !matches!(parts[1].as_str(), "assistant_message" | "reasoning_message" | "tool_call_message" | "approval_request_message" | "tool_return_message" | "stop_reason" | "usage_statistics" | "ping") {
                 let keys: Vec<&str> = d.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
@@ -621,34 +708,53 @@ pub fn trace_line(m: &Value) -> String {
     parts.join(" ")
 }
 
-/// Per-turn usage: prompt/completion/steps summed over the turn's runs;
-/// total and context tokens are the latest run's reading (they track
-/// occupancy, not per-run spend — observed live).
-pub fn aggregate_usage(runs: &[(String, Usage)]) -> Usage {
-    let sum = |f: fn(&Usage) -> Option<u64>| -> Option<u64> {
-        let vals: Vec<u64> = runs.iter().filter_map(|(_, u)| f(u)).collect();
-        (!vals.is_empty()).then(|| vals.iter().sum())
-    };
-    let last = runs.last().map(|(_, u)| u.clone()).unwrap_or_default();
-    Usage {
-        prompt_tokens: sum(|u| u.prompt_tokens),
-        completion_tokens: sum(|u| u.completion_tokens),
-        step_count: sum(|u| u.step_count),
-        total_tokens: last.total_tokens,
-        context_tokens: last.context_tokens,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn u(p: u64, c: u64, ctx: u64) -> Usage {
+        Usage { prompt_tokens: Some(p), completion_tokens: Some(c), total_tokens: Some(ctx), context_tokens: Some(ctx), step_count: Some(1), ..Default::default() }
+    }
+
     #[test]
     fn usage_sums_runs_and_keeps_latest_occupancy() {
-        let u = |p, c, ctx| Usage { prompt_tokens: Some(p), completion_tokens: Some(c), total_tokens: Some(ctx), context_tokens: Some(ctx), step_count: Some(1) };
         // Shape seen live on local-conv-379 (runs 402 then 403).
-        let runs = vec![("local-run-402".to_string(), u(26620, 41, 26661)), ("local-run-403".to_string(), u(112, 12, 26684))];
-        let a = aggregate_usage(&runs);
+        let mut l = TurnUsage::default();
+        l.add("local-run-402", Some(15), u(26620, 41, 26661));
+        l.add("local-run-403", Some(8), u(112, 12, 26684));
+        let a = l.aggregate();
         assert_eq!((a.prompt_tokens, a.completion_tokens, a.context_tokens, a.step_count), (Some(26732), Some(53), Some(26684), Some(2)));
+    }
+
+    #[test]
+    fn two_steps_in_one_run_both_count_and_replays_dedupe() {
+        let mut l = TurnUsage::default();
+        l.add("r1", Some(5), u(1000, 10, 1010));
+        l.add("r1", Some(9), u(200, 20, 1230));
+        l.add("r1", Some(9), u(200, 20, 1230)); // replayed frame
+        let a = l.aggregate();
+        assert_eq!((a.prompt_tokens, a.completion_tokens, a.step_count, a.context_tokens), (Some(1200), Some(30), Some(2), Some(1230)));
+    }
+
+    #[test]
+    fn retry_drops_the_abandoned_run() {
+        let mut l = TurnUsage::default();
+        l.add("r1", Some(3), u(500, 5, 505));
+        l.drop_run(Some("r1"));
+        l.add("r2", Some(3), u(510, 7, 517));
+        let a = l.aggregate();
+        assert_eq!((a.prompt_tokens, a.completion_tokens, a.step_count), (Some(510), Some(7), Some(1)));
+        l.drop_run(None); // unnamed retry: latest run
+        assert_eq!(l.aggregate().prompt_tokens, None);
+    }
+
+    #[test]
+    fn cost_and_cache_fields_sum() {
+        let mut l = TurnUsage::default();
+        l.add("r1", Some(1), Usage { api_cost_usd: Some(0.0125), cached_input_tokens: Some(900), ..u(1000, 10, 1010) });
+        l.add("r2", Some(1), Usage { api_cost_usd: Some(0.0025), cache_write_tokens: Some(40), ..u(100, 5, 1115) });
+        let a = l.aggregate();
+        assert!((a.api_cost_usd.unwrap() - 0.015).abs() < 1e-9);
+        assert_eq!((a.cached_input_tokens, a.cache_write_tokens), (Some(900), Some(40)));
     }
 }

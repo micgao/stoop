@@ -56,8 +56,10 @@ pub struct App {
     loop_status: Option<String>,
     model: Option<String>,
     context_window: Option<u64>,
-    live_usage: Option<Usage>,
-    last_turn: Option<Usage>,
+    /// The worker's per-turn aggregate for the latest turn in this thread:
+    /// "this turn" while replying, "last turn" once idle. Late usage after
+    /// the terminal signal still folds into it.
+    turn_usage: Option<Usage>,
     usage_stale: bool,
     notice: Option<(String, bool)>,
     scroll_back: usize,
@@ -87,8 +89,7 @@ impl App {
             loop_status: None,
             model: None,
             context_window: None,
-            live_usage: None,
-            last_turn: None,
+            turn_usage: None,
             usage_stale: false,
             notice: None,
             scroll_back: 0,
@@ -136,12 +137,15 @@ impl App {
             return;
         }
         self.gen += 1;
+        if self.current.as_deref() != Some(id.as_str()) {
+            // Another thread: its tokens are not this thread's.
+            self.turn_usage = None;
+        }
         self.current = Some(id.clone());
-        self.acc.reset();
+        // The accumulator is reset when the page arrives (Opened), so a failed
+        // reopen keeps the visible transcript.
         self.can_send = false;
-        self.scroll_back = 0;
         self.loop_status = None;
-        self.live_usage = None;
         if self.model.is_some() {
             self.usage_stale = true;
         }
@@ -177,6 +181,8 @@ impl App {
                 self.context_window = context_window;
                 self.usage_stale = false;
                 self.has_more = has_more;
+                self.acc.reset();
+                self.scroll_back = 0;
                 self.acc.rebase(&messages, true);
                 self.can_send = true;
                 self.state.last_conversation_id = Some(conversation_id);
@@ -193,21 +199,19 @@ impl App {
                 self.note(format!("open failed: {error} — Ctrl-R to retry (draft kept)"), true);
             }
             Event::Delta { gen, msg } if gen == self.gen => match &msg {
-                SdkMsg::Retry { reason, attempt, max_attempts } => {
+                SdkMsg::Retry { reason, attempt, max_attempts, .. } => {
                     self.acc.truncate_attempt(self.attempt_mark);
                     self.note(format!("retrying ({reason}) attempt {attempt}/{max_attempts}"), false);
                 }
+                SdkMsg::Error { message, terminal: false, .. } => self.note(format!("recoverable error, server may retry: {message}"), false),
                 SdkMsg::Error { message, .. } => self.note(format!("turn error: {message}"), true),
                 _ => self.acc.apply(&msg),
             },
-            Event::Usage { gen, usage } if gen == self.gen => self.live_usage = Some(usage),
+            Event::Usage { gen, usage } if gen == self.gen => self.turn_usage = Some(usage),
             Event::LoopStatus { gen, status } if gen == self.gen => self.loop_status = Some(status),
             Event::TurnDone { gen, success, stop_reason, detail } if gen == self.gen => {
                 self.turn_running = false;
-                self.acc.settle(success);
-                if let Some(u) = self.live_usage.take() {
-                    self.last_turn = Some(u);
-                }
+                self.acc.settle(self.attempt_mark, success);
                 if success {
                     self.notice = None;
                 } else {
@@ -261,6 +265,7 @@ impl App {
         self.acc.add_user(&text, &otid);
         self.attempt_mark = self.acc.len();
         self.turn_running = true;
+        self.turn_usage = None;
         self.scroll_back = 0;
         self.composer.clear();
         let _ = self.tx.send(Cmd::Send { gen: self.gen, text, otid });
@@ -446,7 +451,7 @@ impl App {
         };
         let stale = if self.usage_stale { " (stale)" } else { "" };
         let model = self.model.clone().unwrap_or_else(|| "—".into());
-        let ctx_used = self.live_usage.as_ref().or(self.last_turn.as_ref()).and_then(|u| u.context_tokens);
+        let ctx_used = self.turn_usage.as_ref().and_then(|u| u.context_tokens);
         let ctx = match (ctx_used, self.context_window) {
             (Some(u), Some(w)) if w > 0 => format!("ctx {}/{} ({}%)", k(u), k(w), u * 100 / w),
             (None, Some(w)) => format!("ctx —/{}", k(w)),
@@ -460,13 +465,19 @@ impl App {
                 c.map(k).unwrap_or_else(|| "—".into())
             ),
         };
-        let tokens = match (&self.live_usage, &self.last_turn) {
-            (Some(u), _) => turn("this turn", u),
-            (None, Some(u)) => turn("last turn", u),
-            (None, None) => "last turn —".into(),
+        let tokens = match (&self.turn_usage, self.turn_running) {
+            (Some(u), true) => turn("this turn", u),
+            (Some(u), false) => turn("last turn", u),
+            (None, _) => "last turn —".into(),
+        };
+        // Authoritative cost only (api_cost_usd); no local rate table yet, so
+        // no `~$` estimate is shown.
+        let cost = match self.turn_usage.as_ref().and_then(|u| u.api_cost_usd) {
+            Some(c) => format!("${c:.4}"),
+            None => "cost —".into(),
         };
         let loop_s = self.loop_status.clone().map(|s| s.to_lowercase()).unwrap_or_default();
-        let mut parts = vec![conn, format!("{model}{stale}"), ctx, tokens, "cost —".into()];
+        let mut parts = vec![conn, format!("{model}{stale}"), ctx, tokens, cost];
         if !loop_s.is_empty() {
             parts.push(loop_s);
         }
