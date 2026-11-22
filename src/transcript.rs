@@ -16,10 +16,12 @@ const MAX_TRACKED_RUNS: usize = 64;
 #[derive(Debug, Clone, PartialEq)]
 pub enum SdkMsg {
     Text { kind: Kind, text: String, uuid: Option<String>, otid: Option<String>, run_id: Option<String>, seq_id: Option<i64> },
-    ToolCall { tool_call_id: String, tool_name: String, input: Option<Value>, raw: Option<String>, uuid: Option<String>, run_id: Option<String> },
-    ToolResult { tool_call_id: String, content: String, is_error: bool, run_id: Option<String> },
-    Error { message: String, stop_reason: String, run_id: Option<String> },
-    Retry { reason: String, attempt: i64, max_attempts: i64 },
+    ToolCall { tool_call_id: String, tool_name: String, input: Option<Value>, raw: Option<String>, uuid: Option<String>, run_id: Option<String>, seq_id: Option<i64> },
+    ToolResult { tool_call_id: String, content: String, is_error: bool, run_id: Option<String>, seq_id: Option<i64> },
+    /// `terminal: false` is a `loop_error` with `is_terminal: false`: the
+    /// server will retry, so the turn stays open.
+    Error { message: String, stop_reason: String, run_id: Option<String>, terminal: bool },
+    Retry { reason: String, attempt: i64, max_attempts: i64, run_id: Option<String> },
     /// Unrecognized delta; forwarded so telemetry can read `usage_statistics`.
     StreamEvent(Value),
 }
@@ -152,6 +154,7 @@ pub fn transform_stream_delta(d: &Value) -> Option<SdkMsg> {
                     message: format!("Missing tool_call_id in {}", mt.unwrap_or("")),
                     stop_reason: "protocol_error".into(),
                     run_id,
+                    terminal: true,
                 });
             };
             // SDK toolInputFromArguments.
@@ -165,21 +168,25 @@ pub fn transform_stream_delta(d: &Value) -> Option<SdkMsg> {
                 }
                 _ => (Some(serde_json::json!({})), None),
             };
-            Some(SdkMsg::ToolCall { tool_call_id, tool_name: name.unwrap_or_else(|| "?".into()), input, raw, uuid, run_id })
+            Some(SdkMsg::ToolCall { tool_call_id, tool_name: name.unwrap_or_else(|| "?".into()), input, raw, uuid, run_id, seq_id })
         }
         Some("tool_return_message") => {
             let (tool_call_id, content, is_error) = tool_return_parts(d)?;
-            Some(SdkMsg::ToolResult { tool_call_id, content, is_error, run_id })
+            Some(SdkMsg::ToolResult { tool_call_id, content, is_error, run_id, seq_id })
         }
         Some("error_message") | Some("loop_error") => {
             let message = s(d, "detail").or_else(|| s(d, "message")).unwrap_or_else(|| "turn failed".into());
             let stop_reason = s(d, "stop_reason").or_else(|| s(d, "error_type")).unwrap_or_else(|| "error".into());
-            Some(SdkMsg::Error { message, stop_reason, run_id })
+            // Server: `loop_error` settles only when `is_terminal !== false`
+            // (letta-code app-server-openai-turn.ts:331-340).
+            let terminal = mt != Some("loop_error") || d.get("is_terminal").and_then(Value::as_bool) != Some(false);
+            Some(SdkMsg::Error { message, stop_reason, run_id, terminal })
         }
         Some("retry") => Some(SdkMsg::Retry {
             reason: s(d, "reason").unwrap_or_else(|| "error".into()),
             attempt: d.get("attempt").and_then(Value::as_i64).unwrap_or(0),
             max_attempts: d.get("max_attempts").and_then(Value::as_i64).unwrap_or(0),
+            run_id,
         }),
         Some("stop_reason") | Some("ping") => None,
         _ => Some(SdkMsg::StreamEvent(d.clone())),
@@ -195,6 +202,8 @@ pub struct Accumulator {
     alias_otid: HashMap<String, String>,
     alias_uuid: HashMap<String, String>,
     seq: Vec<(String, i64)>,
+    /// Run that produced each live row, so a retry can forget its thresholds.
+    row_run: HashMap<String, String>,
     anon: u64,
 }
 
@@ -362,22 +371,33 @@ impl Accumulator {
     }
 
     /// Accumulator `apply` for one live SDK message. `Retry`/`Error` are the
-    /// consumer's job (see `App`), as in the SDK.
+    /// consumer's job (see `App`), as in the SDK. Tool frames are checked
+    /// against the same per-run replay thresholds as text, so a replayed
+    /// argument fragment is not concatenated twice.
     pub fn apply(&mut self, m: &SdkMsg) {
-        match m {
+        let (key, run) = match m {
             SdkMsg::Text { kind, text, uuid, otid, run_id, seq_id } => {
                 if self.is_replay(run_id.as_deref(), *seq_id) {
                     return;
                 }
-                self.write_text(*kind, text, uuid.as_deref(), otid.as_deref(), true);
+                (self.write_text(*kind, text, uuid.as_deref(), otid.as_deref(), true), run_id)
             }
-            SdkMsg::ToolCall { tool_call_id, tool_name, input, raw, .. } => {
-                self.merge_tool_call(tool_call_id, Some(tool_name), input.as_ref(), raw.as_deref(), false);
+            SdkMsg::ToolCall { tool_call_id, tool_name, input, raw, run_id, seq_id, .. } => {
+                if self.is_replay(run_id.as_deref(), *seq_id) {
+                    return;
+                }
+                (self.merge_tool_call(tool_call_id, Some(tool_name), input.as_ref(), raw.as_deref(), false), run_id)
             }
-            SdkMsg::ToolResult { tool_call_id, content, is_error, .. } => {
-                self.merge_tool_result(tool_call_id, content, *is_error);
+            SdkMsg::ToolResult { tool_call_id, content, is_error, run_id, seq_id } => {
+                if self.is_replay(run_id.as_deref(), *seq_id) {
+                    return;
+                }
+                (self.merge_tool_result(tool_call_id, content, *is_error), run_id)
             }
-            _ => {}
+            _ => return,
+        };
+        if let Some(r) = run {
+            self.row_run.insert(key, r.clone());
         }
     }
 
@@ -437,10 +457,13 @@ impl Accumulator {
         }
     }
 
-    /// Terminal settle: unresolved tools become complete (success) or failed.
-    pub fn settle(&mut self, success: bool) {
-        for row in self.rows.values_mut() {
-            if let Row::Tool { status, result, .. } = row {
+    /// Terminal settle for the turn's own rows (index >= `mark`): unresolved
+    /// tools become complete (success) or failed. Older history rows keep
+    /// their unresolved status.
+    pub fn settle(&mut self, mark: usize, success: bool) {
+        let keys: Vec<String> = self.order.iter().skip(mark).cloned().collect();
+        for k in keys {
+            if let Some(Row::Tool { status, result, .. }) = self.rows.get_mut(&k) {
                 if result.is_none() && *status != ToolStatus::Failed {
                     *status = if success { ToolStatus::Complete } else { ToolStatus::Failed };
                 }
@@ -449,7 +472,9 @@ impl Accumulator {
     }
 
     /// Retry: drop rows the abandoned attempt produced (non-user rows added
-    /// since `mark`), keep the user row and history.
+    /// since `mark`), keep the user row and history, and forget the seq
+    /// thresholds of the runs those rows came from so the replayed attempt
+    /// renders again.
     pub fn truncate_attempt(&mut self, mark: usize) {
         let removed: Vec<String> = self
             .order
@@ -458,10 +483,17 @@ impl Accumulator {
             .filter(|k| !matches!(self.rows.get(*k), Some(Row::Text { kind: Kind::User, .. })))
             .cloned()
             .collect();
+        let mut runs: Vec<String> = Vec::new();
         for k in &removed {
             self.rows.remove(k);
             self.meta.remove(k);
+            if let Some(r) = self.row_run.remove(k) {
+                if !runs.contains(&r) {
+                    runs.push(r);
+                }
+            }
         }
+        self.seq.retain(|(r, _)| !runs.contains(r));
         self.alias_otid.retain(|_, v| !removed.contains(v));
         self.alias_uuid.retain(|_, v| !removed.contains(v));
         self.order.retain(|k| !removed.contains(k));
@@ -596,5 +628,66 @@ mod tests {
         let m = transform_stream_delta(&json!({"message_type":"tool_call_message","tool_call":{"name":"x"}}));
         assert!(matches!(m, Some(SdkMsg::Error { stop_reason, .. }) if stop_reason == "protocol_error"));
         assert_eq!(transform_stream_delta(&json!({"message_type":"ping"})), None);
+    }
+
+    // Review #3: a non-terminal loop_error must not settle the turn.
+    #[test]
+    fn loop_error_terminality() {
+        let soft = transform_stream_delta(&json!({"message_type":"loop_error","message":"rate limited","is_terminal":false}));
+        assert!(matches!(soft, Some(SdkMsg::Error { terminal: false, .. })));
+        let hard = transform_stream_delta(&json!({"message_type":"loop_error","message":"boom"}));
+        assert!(matches!(hard, Some(SdkMsg::Error { terminal: true, .. })));
+        let em = transform_stream_delta(&json!({"message_type":"error_message","message":"x","is_terminal":false}));
+        assert!(matches!(em, Some(SdkMsg::Error { terminal: true, .. })));
+        let r = transform_stream_delta(&json!({"message_type":"retry","attempt":2,"max_attempts":3,"run_id":"r9"}));
+        assert!(matches!(r, Some(SdkMsg::Retry { attempt: 2, run_id: Some(ref id), .. }) if id == "r9"));
+    }
+
+    // Review #4: after a retry truncation, the replayed run renders again.
+    #[test]
+    fn replay_after_retry_is_not_dropped() {
+        let mut a = Accumulator::default();
+        a.add_user("q", "o");
+        let mark = a.len();
+        for seq in 1..=3 {
+            a.apply(&transform_stream_delta(&json!({"message_type":"assistant_message","content":"x","id":"m1","run_id":"r1","seq_id":seq})).unwrap());
+        }
+        a.truncate_attempt(mark);
+        assert_eq!(a.len(), 1);
+        for seq in 1..=3 {
+            a.apply(&transform_stream_delta(&json!({"message_type":"assistant_message","content":"y","id":"m1","run_id":"r1","seq_id":seq})).unwrap());
+        }
+        let texts: Vec<String> = a.rows().filter_map(|r| match r { Row::Text { kind: Kind::Assistant, text, .. } => Some(text.clone()), _ => None }).collect();
+        assert_eq!(texts, vec!["yyy"]);
+    }
+
+    // Review #5: settle touches only the turn's rows, not older history.
+    #[test]
+    fn settle_respects_mark() {
+        let mut a = Accumulator::default();
+        a.rebase(&[json!({"message_type":"approval_request_message","id":"h","tool_call":{"tool_call_id":"old","name":"Bash","arguments":"{}"}})], true);
+        let mark = a.len();
+        a.apply(&transform_stream_delta(&json!({"message_type":"tool_call_message","tool_call":{"tool_call_id":"new","name":"Bash","arguments":"{\"c\":1}"}})).unwrap());
+        a.settle(mark, true);
+        let statuses: Vec<(String, ToolStatus)> = a.rows().filter_map(|r| match r { Row::Tool { tool_call_id, status, .. } => Some((tool_call_id.clone(), status.clone())), _ => None }).collect();
+        assert_eq!(statuses, vec![("old".into(), ToolStatus::Ready), ("new".into(), ToolStatus::Complete)]);
+    }
+
+    // Review #6: a replayed tool-argument fragment is not concatenated twice.
+    #[test]
+    fn replayed_tool_fragment_is_skipped() {
+        let mut a = Accumulator::default();
+        let frag = |f: &str, seq: i64| json!({"message_type":"tool_call_message","run_id":"r1","seq_id":seq,"tool_call":{"tool_call_id":"t1","name":"Bash","arguments":f}});
+        a.apply(&transform_stream_delta(&frag("{\"command\":", 1)).unwrap());
+        a.apply(&transform_stream_delta(&frag("{\"command\":", 1)).unwrap()); // replay
+        a.apply(&transform_stream_delta(&frag("\"ls\"}", 2)).unwrap());
+        match a.rows().next().unwrap() {
+            Row::Tool { input, raw_arguments, arguments_complete, .. } => {
+                assert_eq!(input, &json!({"command":"ls"}));
+                assert_eq!(raw_arguments.as_deref(), Some("{\"command\":\"ls\"}"));
+                assert!(*arguments_complete);
+            }
+            r => panic!("{r:?}"),
+        };
     }
 }
