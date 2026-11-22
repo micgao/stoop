@@ -79,13 +79,15 @@ impl Conn {
     }
 
     /// Send `{type, request_id, ...body}` and wait for `{type: response_type,
-    /// request_id}`. Other frames go to `sink`.
+    /// request_id}`. Other frames go to `sink`; a reply it returns (e.g. an
+    /// approval response) is sent immediately, so the control handler is live
+    /// before and during `runtime_start`.
     pub fn request(
         &mut self,
         kind: &str,
         body: Value,
         response_type: &str,
-        sink: &mut dyn FnMut(Value),
+        sink: &mut dyn FnMut(Value) -> Option<Value>,
     ) -> Result<Value> {
         let request_id = self.next_request_id(kind);
         let mut cmd = Map::new();
@@ -108,7 +110,9 @@ impl Conn {
             if matches {
                 return Ok(msg);
             }
-            sink(msg);
+            if let Some(reply) = sink(msg) {
+                self.send(&reply)?;
+            }
         }
     }
 

@@ -2,6 +2,7 @@
 //! the loopback App Server. See DESIGN.md.
 
 mod app;
+mod approval;
 mod config;
 mod state;
 mod transcript;
@@ -48,9 +49,13 @@ fn main() {
     let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
     let local = state::LocalState::load(&cfg.state_file);
     registry.threads.extend(local.created_conversation_ids.iter().cloned());
-    let permission_mode = std::env::var("PORCH_CHAT_PERMISSION_MODE").ok().filter(|m| {
-        matches!(m.as_str(), "standard" | "acceptEdits" | "unrestricted" | "strict")
-    });
+    // SDK permissionMode, normalized the SDK way. Unset: no mode is sent on
+    // runtime_start (it persists per conversation server-side) and the
+    // approval gate is "standard", so can_use_tool requests are denied.
+    let permission_mode = std::env::var("PORCH_CHAT_PERMISSION_MODE")
+        .ok()
+        .and_then(|m| approval::normalize_mode(Some(m.trim())))
+        .map(str::to_string);
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -108,7 +113,7 @@ fn probe(cfg: &config::Config) -> i32 {
     let run = || -> Result<(), String> {
         let token = config::read_token(&cfg.token_file)?;
         let mut c = transport::Conn::connect(&cfg.ws_url, &token, "probe")?;
-        let mut sink = |m: Value| println!("  (other frame: {})", m.get("type").and_then(Value::as_str).unwrap_or("?"));
+        let mut sink = |m: Value| -> Option<Value> { println!("  (other frame: {})", m.get("type").and_then(Value::as_str).unwrap_or("?")); None };
         let r = c.request(
             "conversation_list",
             json!({"query": {"agent_id": cfg.agent_id, "limit": 100, "order": "desc", "order_by": "last_message_at", "archive_status": "unarchived"}}),
