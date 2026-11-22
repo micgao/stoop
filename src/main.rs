@@ -37,7 +37,8 @@ fn main() {
         std::process::exit(probe(&cfg));
     }
     if args.iter().any(|a| a == "--spike-turn") {
-        std::process::exit(spike_turn(&cfg));
+        let message = args.iter().position(|a| a == "--message").and_then(|i| args.get(i + 1)).cloned();
+        std::process::exit(spike_turn(&cfg, message));
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("porch-chat [--probe]\n  Tab threads/composer · Enter send/open · Alt-Enter newline · PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit");
@@ -181,7 +182,7 @@ fn probe(cfg: &config::Config) -> i32 {
 /// real Worker → App path, render the transcript pane, archive the thread,
 /// confirm it leaves the filtered catalog, disconnect. Never touches existing
 /// conversations: the only send target is the id `conversation_create` returns.
-fn spike_turn(cfg: &config::Config) -> i32 {
+fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
     use ratatui::backend::TestBackend;
     use std::time::Instant;
     use worker::{Cmd, Event};
@@ -281,9 +282,12 @@ fn spike_turn(cfg: &config::Config) -> i32 {
         log.push(format!("{} opened {id} (session ready)", stamp(&t0)));
 
         // 3. One live turn.
-        let msg = "This is an automated check from the new porch-chat terminal client, in a throwaway thread. \
-                   Please reply with one short sentence, and nothing else.";
-        app.submit(msg);
+        let msg = message.unwrap_or_else(|| {
+            "This is an automated check from the new porch-chat terminal client, in a throwaway thread. \
+             Please reply with one short sentence, and nothing else."
+                .to_string()
+        });
+        app.submit(&msg);
         log.push(format!("{} sent input/create_message (user row rendered optimistically)", stamp(&t0)));
         let settled = pump!(240, |e| {
             let label = match &e {
@@ -327,8 +331,9 @@ fn spike_turn(cfg: &config::Config) -> i32 {
         for r in app.rows() {
             log.push(match r {
                 transcript::Row::Text { kind, text, otid } => format!("row {kind:?} otid={otid:?} {}ch", text.chars().count()),
-                transcript::Row::Tool { tool_call_id, tool_name, status, result, .. } => {
-                    format!("row Tool id={tool_call_id} name={tool_name} status={status:?} result={}", result.is_some())
+                transcript::Row::Tool { tool_call_id, tool_name, input, status, result, .. } => {
+                    let res = result.as_ref().map(|(c, e)| format!("error={e} {:?}", c.chars().take(80).collect::<String>()));
+                    format!("row Tool id={tool_call_id} name={tool_name} status={status:?} input={input} result={res:?}")
                 }
             });
         }

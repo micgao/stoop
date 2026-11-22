@@ -65,6 +65,9 @@ pub enum Event {
 struct Turn {
     evidence: bool,
     requires_approval_stop: bool,
+    /// Latest usage_statistics per run. A turn with tool use spans several
+    /// runs (observed live: tool call in one run, reply in the next).
+    usage_by_run: Vec<(String, Usage)>,
 }
 
 struct Live {
@@ -309,7 +312,7 @@ impl Worker {
             },
         });
         match live.conn.send(&cmd) {
-            Ok(()) => live.turn = Some(Turn { evidence: false, requires_approval_stop: false }),
+            Ok(()) => live.turn = Some(Turn { evidence: false, requires_approval_stop: false, usage_by_run: Vec::new() }),
             Err(error) => self.emit(Event::SendFailed { gen, error }),
         }
     }
@@ -458,6 +461,17 @@ impl Worker {
                     context_tokens: n("context_tokens"),
                     step_count: n("step_count"),
                 };
+                let run = ev.get("run_id").and_then(Value::as_str).unwrap_or("").to_string();
+                let usage = match self.live.as_mut().and_then(|l| l.turn.as_mut()) {
+                    Some(turn) => {
+                        match turn.usage_by_run.iter_mut().find(|(r, _)| *r == run) {
+                            Some(slot) => slot.1 = usage, // replay or update within a run
+                            None => turn.usage_by_run.push((run, usage)),
+                        }
+                        aggregate_usage(&turn.usage_by_run)
+                    }
+                    None => usage,
+                };
                 self.emit(Event::Usage { gen, usage });
             }
         }
@@ -605,4 +619,36 @@ pub fn trace_line(m: &Value) -> String {
         }
     }
     parts.join(" ")
+}
+
+/// Per-turn usage: prompt/completion/steps summed over the turn's runs;
+/// total and context tokens are the latest run's reading (they track
+/// occupancy, not per-run spend — observed live).
+pub fn aggregate_usage(runs: &[(String, Usage)]) -> Usage {
+    let sum = |f: fn(&Usage) -> Option<u64>| -> Option<u64> {
+        let vals: Vec<u64> = runs.iter().filter_map(|(_, u)| f(u)).collect();
+        (!vals.is_empty()).then(|| vals.iter().sum())
+    };
+    let last = runs.last().map(|(_, u)| u.clone()).unwrap_or_default();
+    Usage {
+        prompt_tokens: sum(|u| u.prompt_tokens),
+        completion_tokens: sum(|u| u.completion_tokens),
+        step_count: sum(|u| u.step_count),
+        total_tokens: last.total_tokens,
+        context_tokens: last.context_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_sums_runs_and_keeps_latest_occupancy() {
+        let u = |p, c, ctx| Usage { prompt_tokens: Some(p), completion_tokens: Some(c), total_tokens: Some(ctx), context_tokens: Some(ctx), step_count: Some(1) };
+        // Shape seen live on local-conv-379 (runs 402 then 403).
+        let runs = vec![("local-run-402".to_string(), u(26620, 41, 26661)), ("local-run-403".to_string(), u(112, 12, 26684))];
+        let a = aggregate_usage(&runs);
+        assert_eq!((a.prompt_tokens, a.completion_tokens, a.context_tokens, a.step_count), (Some(26732), Some(53), Some(26684), Some(2)));
+    }
 }
