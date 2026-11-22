@@ -100,6 +100,36 @@ impl App {
         let _ = self.tx.send(Cmd::Catalog);
     }
 
+    // Headless driver hooks (spike verification).
+    pub fn skip_initial_open(&mut self) {
+        self.initial_open_done = true;
+    }
+    pub fn open_thread(&mut self, id: String) {
+        self.open(id);
+    }
+    pub fn submit(&mut self, text: &str) {
+        self.composer = text.to_string();
+        self.send();
+    }
+    pub fn ready(&self) -> bool {
+        self.can_send
+    }
+    pub fn replying(&self) -> bool {
+        self.turn_running
+    }
+    pub fn notice_text(&self) -> Option<String> {
+        self.notice.as_ref().map(|n| n.0.clone())
+    }
+    pub fn thread_ids(&self) -> Vec<String> {
+        self.threads.iter().map(|t| t.id.clone()).collect()
+    }
+    pub fn rows(&self) -> Vec<Row> {
+        self.acc.rows().cloned().collect()
+    }
+    pub fn state_mut(&mut self) -> &mut LocalState {
+        &mut self.state
+    }
+
     fn open(&mut self, id: String) {
         if self.turn_running {
             self.note("a reply is in progress; switch threads when it finishes", true);

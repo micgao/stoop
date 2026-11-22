@@ -21,6 +21,8 @@ pub enum Cmd {
     Catalog,
     Open { conversation_id: String, gen: u64 },
     Send { gen: u64, text: String, otid: String },
+    Create { summary: String },
+    Archive { conversation_id: String },
     Quit,
 }
 
@@ -54,6 +56,10 @@ pub enum Event {
     SendFailed { gen: u64, error: String },
     Notice(String),
     Disconnected { gen: u64, error: String },
+    Created(Result<String, String>),
+    Archived(Result<String, String>),
+    /// One line per live frame (spike tracing only; shapes, not content).
+    Trace(String),
 }
 
 struct Turn {
@@ -75,6 +81,7 @@ pub struct Worker {
     cfg: Config,
     registry: Registry,
     permission_mode: Option<String>,
+    pub trace: bool,
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
     live: Option<Live>,
@@ -82,7 +89,7 @@ pub struct Worker {
 
 impl Worker {
     pub fn new(cfg: Config, registry: Registry, permission_mode: Option<String>, rx: Receiver<Cmd>, tx: Sender<Event>) -> Self {
-        Worker { cfg, registry, permission_mode, rx, tx, live: None }
+        Worker { cfg, registry, permission_mode, trace: false, rx, tx, live: None }
     }
 
     fn emit(&self, e: Event) {
@@ -118,6 +125,14 @@ impl Worker {
                 }
                 Some(Cmd::Open { conversation_id, gen }) => self.open(conversation_id, gen),
                 Some(Cmd::Send { gen, text, otid }) => self.send(gen, text, otid),
+                Some(Cmd::Create { summary }) => {
+                    let r = self.create(summary);
+                    self.emit(Event::Created(r));
+                }
+                Some(Cmd::Archive { conversation_id }) => {
+                    let r = self.archive(conversation_id);
+                    self.emit(Event::Archived(r));
+                }
                 None => {}
             }
             self.pump();
@@ -324,6 +339,9 @@ impl Worker {
     }
 
     fn dispatch(&mut self, m: Value) {
+        if self.trace {
+            self.emit(Event::Trace(trace_line(&m)));
+        }
         let Some(live) = self.live.as_mut() else { return };
         let gen = live.gen;
         let ty = m.get("type").and_then(Value::as_str).unwrap_or("").to_string();
@@ -467,4 +485,124 @@ impl Worker {
             self.complete(false, Some(stop), Some(detail));
         }
     }
+}
+
+impl Worker {
+    /// `conversation_create` with `body:{agent_id, summary}` (SDK
+    /// `conversationCreateBody`; undefined fields are dropped by JSON). The new
+    /// id joins the in-memory registry so it can be opened.
+    fn create(&mut self, summary: String) -> Result<String, String> {
+        let mut conn = self.connect("create")?;
+        let r = conn.request(
+            "conversation_create",
+            json!({"body": {"agent_id": self.cfg.agent_id, "summary": summary}}),
+            "conversation_create_response",
+            &mut |_m| {},
+        );
+        conn.close();
+        let r = r?;
+        let conv = ensure(&r, "conversation", "conversation_create")?;
+        let id = conv.get("id").and_then(Value::as_str).filter(|i| config::is_id(i)).ok_or("conversation_create: no valid id")?;
+        if conv.get("agent_id").and_then(Value::as_str) != Some(self.cfg.agent_id.as_str()) {
+            return Err("conversation_create answered for a different agent".into());
+        }
+        if !self.registry.threads.iter().any(|t| t == id) {
+            self.registry.threads.push(id.to_string());
+        }
+        Ok(id.to_string())
+    }
+
+    /// `conversation_update` with `body:{archived:true}`. The pin is protected.
+    fn archive(&mut self, conversation_id: String) -> Result<String, String> {
+        if self.registry.pin.as_deref() == Some(conversation_id.as_str()) {
+            return Err("the porch pin cannot be archived".into());
+        }
+        if !self.registry.members().contains(&conversation_id) {
+            return Err("conversation is not in the porch registry".into());
+        }
+        if self.live.as_ref().is_some_and(|l| l.conversation_id == conversation_id) {
+            if self.live.as_ref().is_some_and(|l| l.turn.is_some()) {
+                return Err("a reply is in progress in this conversation".into());
+            }
+            self.live.take().unwrap().conn.close();
+        }
+        let mut conn = self.connect("archive")?;
+        let r = conn.request(
+            "conversation_update",
+            json!({"conversation_id": conversation_id, "body": {"archived": true}}),
+            "conversation_update_response",
+            &mut |_m| {},
+        );
+        conn.close();
+        let r = r?;
+        let conv = ensure(&r, "conversation", "conversation_update")?;
+        if conv.get("archived").and_then(Value::as_bool) != Some(true) {
+            return Err("conversation_update did not report archived".into());
+        }
+        Ok(conversation_id)
+    }
+}
+
+/// Shape-only summary of one frame: type, delta message_type, ids, sizes.
+pub fn trace_line(m: &Value) -> String {
+    let ty = m.get("type").and_then(Value::as_str).unwrap_or("?");
+    let mut parts = vec![ty.to_string()];
+    let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    match ty {
+        "stream_delta" => {
+            let d = m.get("delta").cloned().unwrap_or(Value::Null);
+            parts.push(str_of(&d, "message_type").unwrap_or_else(|| "?".into()));
+            for k in ["run_id", "otid", "stop_reason", "tool_call_id", "status"] {
+                if let Some(v) = str_of(&d, k) {
+                    parts.push(format!("{k}={v}"));
+                }
+            }
+            if let Some(n) = d.get("seq_id").and_then(Value::as_i64) {
+                parts.push(format!("seq={n}"));
+            }
+            if let Some(tc) = d.get("tool_call").or_else(|| d.get("tool_calls").and_then(|t| t.get(0))) {
+                if let Some(v) = str_of(tc, "tool_call_id").or_else(|| str_of(tc, "id")) {
+                    parts.push(format!("tool_call_id={v}"));
+                }
+                if let Some(v) = str_of(tc, "name") {
+                    parts.push(format!("name={v}"));
+                }
+            }
+            if let Some(t) = d.get("content").and_then(crate::transcript::text_from_content).or_else(|| str_of(&d, "reasoning")) {
+                parts.push(format!("text={}ch", t.chars().count()));
+            }
+            for k in ["prompt_tokens", "completion_tokens", "total_tokens", "context_tokens", "step_count"] {
+                if let Some(n) = d.get(k).and_then(Value::as_u64) {
+                    parts.push(format!("{k}={n}"));
+                }
+            }
+            if !matches!(parts[1].as_str(), "assistant_message" | "reasoning_message" | "tool_call_message" | "approval_request_message" | "tool_return_message" | "stop_reason" | "usage_statistics" | "ping") {
+                let keys: Vec<&str> = d.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+                parts.push(format!("keys={keys:?}"));
+            }
+        }
+        "update_loop_status" => {
+            if let Some(s) = m.pointer("/loop_status/status").and_then(Value::as_str) {
+                parts.push(s.to_string());
+            }
+        }
+        "update_device_status" => {
+            if let Some(b) = m.pointer("/device_status/is_processing").and_then(Value::as_bool) {
+                parts.push(format!("is_processing={b}"));
+            }
+        }
+        "control_request" => {
+            if let Some(s) = m.pointer("/request/subtype").and_then(Value::as_str) {
+                parts.push(s.to_string());
+            }
+            if let Some(s) = m.pointer("/request/tool_name").and_then(Value::as_str) {
+                parts.push(format!("tool={s}"));
+            }
+        }
+        _ => {
+            let keys: Vec<&str> = m.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+            parts.push(format!("keys={keys:?}"));
+        }
+    }
+    parts.join(" ")
 }

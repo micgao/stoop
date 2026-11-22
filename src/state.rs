@@ -50,6 +50,9 @@ impl Registry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalState {
     pub last_conversation_id: Option<String>,
+    /// Threads this client created (spike threads); registry members.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_conversation_ids: Vec<String>,
 }
 
 impl LocalState {
@@ -101,7 +104,7 @@ mod tests {
     fn state_roundtrip() {
         let dir = std::env::temp_dir().join(format!("porch-chat-test-{}", std::process::id()));
         let p = dir.join("state.json");
-        LocalState { last_conversation_id: Some("local-conv-1".into()) }.save(&p).unwrap();
+        LocalState { last_conversation_id: Some("local-conv-1".into()), ..Default::default() }.save(&p).unwrap();
         assert_eq!(LocalState::load(&p).last_conversation_id.as_deref(), Some("local-conv-1"));
         let _ = fs::remove_dir_all(dir);
     }

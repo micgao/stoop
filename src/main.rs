@@ -36,13 +36,17 @@ fn main() {
     if args.iter().any(|a| a == "--probe") {
         std::process::exit(probe(&cfg));
     }
+    if args.iter().any(|a| a == "--spike-turn") {
+        std::process::exit(spike_turn(&cfg));
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("porch-chat [--probe]\n  Tab threads/composer · Enter send/open · Alt-Enter newline · PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit");
         return;
     }
 
-    let registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
+    let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
     let local = state::LocalState::load(&cfg.state_file);
+    registry.threads.extend(local.created_conversation_ids.iter().cloned());
     let permission_mode = std::env::var("PORCH_CHAT_PERMISSION_MODE").ok().filter(|m| {
         matches!(m.as_str(), "standard" | "acceptEdits" | "unrestricted" | "strict")
     });
@@ -170,5 +174,217 @@ fn probe(cfg: &config::Config) -> i32 {
             eprintln!("probe failed: {e}");
             1
         }
+    }
+}
+
+/// Spike work order: create a dedicated thread, run one live turn through the
+/// real Worker → App path, render the transcript pane, archive the thread,
+/// confirm it leaves the filtered catalog, disconnect. Never touches existing
+/// conversations: the only send target is the id `conversation_create` returns.
+fn spike_turn(cfg: &config::Config) -> i32 {
+    use ratatui::backend::TestBackend;
+    use std::time::Instant;
+    use worker::{Cmd, Event};
+
+    let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
+    let mut local = state::LocalState::load(&cfg.state_file);
+    let prior_last = local.last_conversation_id.clone();
+    registry.threads.extend(local.created_conversation_ids.iter().cloned());
+    let existing = registry.members();
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let mut w = worker::Worker::new(cfg.clone(), registry.clone(), None, cmd_rx, ev_tx);
+    w.trace = true;
+    let handle = std::thread::spawn(move || w.run());
+    let mut app = app::App::new(cmd_tx.clone(), registry, local.clone(), cfg.state_file.clone());
+    app.skip_initial_open();
+
+    let t0 = Instant::now();
+    let stamp = |t: &Instant| format!("{:>6.2}s", t.elapsed().as_secs_f64());
+    let mut log: Vec<String> = Vec::new();
+    let fail = |msg: String, log: &mut Vec<String>| {
+        log.push(format!("FAIL {msg}"));
+        eprintln!("spike: {msg}");
+    };
+
+    // Pump events until `done` says stop, or timeout.
+    macro_rules! pump {
+        ($secs:expr, |$e:ident| $body:block) => {{
+            let deadline = Instant::now() + Duration::from_secs($secs);
+            let mut ok = false;
+            while Instant::now() < deadline {
+                match ev_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Event::Trace(line)) => log.push(format!("{} frame {line}", stamp(&t0))),
+                    Ok($e) => {
+                        let stop: bool = $body;
+                        if stop {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            ok
+        }};
+    }
+
+    let mut code = 1;
+    'run: {
+        // 1. Create the dedicated spike thread.
+        let _ = cmd_tx.send(Cmd::Create { summary: "porch-chat spike (safe to ignore)".into() });
+        let mut created: Option<String> = None;
+        if !pump!(30, |e| {
+            match e {
+                Event::Created(r) => {
+                    match r {
+                        Ok(id) => created = Some(id),
+                        Err(err) => log.push(format!("create error: {err}")),
+                    }
+                    true
+                }
+                other => {
+                    app.on_event(other);
+                    false
+                }
+            }
+        }) || created.is_none()
+        {
+            fail("conversation_create did not succeed".into(), &mut log);
+            break 'run;
+        }
+        let id = created.unwrap();
+        if existing.contains(&id) || cfg.porch_conversation_id.as_deref() == Some(id.as_str()) {
+            fail(format!("created id {id} collides with an existing thread; refusing to send"), &mut log);
+            break 'run;
+        }
+        log.push(format!("{} created {id}", stamp(&t0)));
+        local.created_conversation_ids.push(id.clone());
+        app.state_mut().created_conversation_ids.push(id.clone());
+        if let Err(e) = local.save(&cfg.state_file) {
+            fail(format!("could not register in local state: {}", e.kind()), &mut log);
+        }
+
+        // 2. Open it (retrieve, runtime_start, 100 newest).
+        app.open_thread(id.clone());
+        if !pump!(30, |e| {
+            let opened = matches!(&e, Event::Opened { .. });
+            let failed = matches!(&e, Event::OpenFailed { .. });
+            app.on_event(e);
+            opened || failed
+        }) || !app.ready()
+        {
+            fail(format!("open failed: {:?}", app.notice_text()), &mut log);
+            break 'run;
+        }
+        log.push(format!("{} opened {id} (session ready)", stamp(&t0)));
+
+        // 3. One live turn.
+        let msg = "This is an automated check from the new porch-chat terminal client, in a throwaway thread. \
+                   Please reply with one short sentence, and nothing else.";
+        app.submit(msg);
+        log.push(format!("{} sent input/create_message (user row rendered optimistically)", stamp(&t0)));
+        let settled = pump!(240, |e| {
+            let label = match &e {
+                Event::Delta { msg, .. } => Some(format!("delta→{}", delta_label(msg))),
+                Event::LoopStatus { status, .. } => Some(format!("loop_status {status}")),
+                Event::Usage { usage, .. } => Some(format!("usage {usage:?}")),
+                Event::TurnDone { success, stop_reason, detail, .. } => Some(format!("TURN DONE success={success} stop_reason={stop_reason:?} detail={detail:?}")),
+                Event::Notice(n) => Some(format!("notice {n}")),
+                Event::SendFailed { error, .. } => Some(format!("send failed {error}")),
+                Event::Disconnected { error, .. } => Some(format!("disconnected {error}")),
+                _ => None,
+            };
+            if let Some(l) = label {
+                log.push(format!("{}   app {l}", stamp(&t0)));
+            }
+            let end = matches!(&e, Event::TurnDone { .. } | Event::SendFailed { .. } | Event::Disconnected { .. });
+            app.on_event(e);
+            end
+        });
+        // Let the trailing frames (loop status, usage) land.
+        pump!(3, |e| {
+            app.on_event(e);
+            false
+        });
+        if !settled || app.replying() {
+            fail("turn did not settle".into(), &mut log);
+        }
+
+        // 4. Render the real transcript pane.
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut screen = Vec::new();
+        for y in 0..buf.area.height {
+            let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            screen.push(line.trim_end().to_string());
+        }
+        log.push("---- rendered screen (120x30, TestBackend) ----".into());
+        log.extend(screen.into_iter().filter(|l| !l.is_empty()));
+        log.push("---- rows ----".into());
+        for r in app.rows() {
+            log.push(match r {
+                transcript::Row::Text { kind, text, otid } => format!("row {kind:?} otid={otid:?} {}ch", text.chars().count()),
+                transcript::Row::Tool { tool_call_id, tool_name, status, result, .. } => {
+                    format!("row Tool id={tool_call_id} name={tool_name} status={status:?} result={}", result.is_some())
+                }
+            });
+        }
+
+        // 5. Archive and confirm it leaves the filtered catalog.
+        let _ = cmd_tx.send(Cmd::Archive { conversation_id: id.clone() });
+        let archived = pump!(30, |e| { match e {
+            Event::Archived(r) => {
+                log.push(format!("{} archive: {r:?}", stamp(&t0)));
+                r.is_ok()
+            }
+            other => {
+                app.on_event(other);
+                false
+            }
+        } });
+        if !archived {
+            fail("archive failed".into(), &mut log);
+            break 'run;
+        }
+        let _ = cmd_tx.send(Cmd::Catalog);
+        pump!(30, |e| {
+            let is_cat = matches!(&e, Event::Catalog(_));
+            app.on_event(e);
+            is_cat
+        });
+        let still_listed = app.thread_ids().contains(&id);
+        log.push(format!("{} catalog after archive: {} threads, spike listed={still_listed}", stamp(&t0), app.thread_ids().len()));
+        if still_listed {
+            fail("archived spike thread still listed".into(), &mut log);
+            break 'run;
+        }
+        code = if log.iter().any(|l| l.starts_with("FAIL")) { 1 } else { 0 };
+    }
+
+    // 6. Disconnect cleanly; leave the remembered thread as it was.
+    let _ = cmd_tx.send(Cmd::Quit);
+    let joined = handle.join().is_ok();
+    log.push(format!("{} worker joined cleanly={joined}", stamp(&t0)));
+    let mut st = state::LocalState::load(&cfg.state_file);
+    st.last_conversation_id = prior_last;
+    let _ = st.save(&cfg.state_file);
+    for l in &log {
+        println!("{l}");
+    }
+    code
+}
+
+fn delta_label(m: &transcript::SdkMsg) -> String {
+    use transcript::SdkMsg::*;
+    match m {
+        Text { kind, text, run_id, seq_id, .. } => format!("{kind:?} text +{}ch run={run_id:?} seq={seq_id:?}", text.chars().count()),
+        ToolCall { tool_call_id, tool_name, .. } => format!("tool row {tool_name} id={tool_call_id}"),
+        ToolResult { tool_call_id, is_error, .. } => format!("tool result id={tool_call_id} error={is_error}"),
+        Error { message, stop_reason, .. } => format!("error {stop_reason}: {message}"),
+        Retry { reason, attempt, .. } => format!("retry {reason} #{attempt}"),
+        StreamEvent(ev) => format!("stream_event {}", ev.get("message_type").and_then(Value::as_str).unwrap_or("?")),
     }
 }
