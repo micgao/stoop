@@ -690,4 +690,20 @@ mod tests {
             r => panic!("{r:?}"),
         };
     }
+
+    // Load Older: a larger page rebased over the 100-page plus a live turn
+    // puts the older row first, keeps the live row last, duplicates nothing.
+    #[test]
+    fn larger_page_rebase_keeps_live_rows() {
+        let page = |ids: &[&str]| -> Vec<Value> {
+            ids.iter().rev().map(|id| json!({"message_type":"assistant_message","id":id,"content":[{"type":"text","text":id}]})).collect()
+        };
+        let mut a = Accumulator::default();
+        a.rebase(&page(&["m2", "m3"]), true);
+        a.add_user("live q", "o-live");
+        a.apply(&transform_stream_delta(&json!({"message_type":"assistant_message","content":"live a","id":"m-live","run_id":"r","seq_id":1})).unwrap());
+        a.rebase(&page(&["m1", "m2", "m3"]), true);
+        let texts: Vec<String> = a.rows().map(|r| match r { Row::Text { text, .. } => text.clone(), _ => String::new() }).collect();
+        assert_eq!(texts, vec!["m1", "m2", "m3", "live q", "live a"]);
+    }
 }

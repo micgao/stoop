@@ -22,6 +22,13 @@ const AMBER: Color = Color::Rgb(0xe2, 0xa6, 0x5c);
 const DIM: Color = Color::Rgb(0x8a, 0x84, 0x7a);
 const RED: Color = Color::Rgb(0xd8, 0x6a, 0x5c);
 
+/// A sidebar action waiting for input.
+#[derive(Debug, Clone, PartialEq)]
+enum Prompt {
+    Rename { id: String, buf: String },
+    Archive { id: String, title: String },
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Focus {
     Sidebar,
@@ -52,6 +59,10 @@ pub struct App {
     turn_running: bool,
     can_send: bool,
     has_more: bool,
+    /// Size of the page currently shown (100, 200, … up to the cap).
+    history_limit: u64,
+    loading_history: bool,
+    prompt: Option<Prompt>,
     conn: Conn,
     loop_status: Option<String>,
     model: Option<String>,
@@ -85,6 +96,9 @@ impl App {
             turn_running: false,
             can_send: false,
             has_more: false,
+            history_limit: crate::worker::HISTORY_LIMIT,
+            loading_history: false,
+            prompt: None,
             conn: Conn::Connecting,
             loop_status: None,
             model: None,
@@ -181,6 +195,8 @@ impl App {
                 self.context_window = context_window;
                 self.usage_stale = false;
                 self.has_more = has_more;
+                self.history_limit = crate::worker::HISTORY_LIMIT;
+                self.loading_history = false;
                 self.acc.reset();
                 self.scroll_back = 0;
                 self.acc.rebase(&messages, true);
@@ -236,6 +252,42 @@ impl App {
                     self.note(format!("{error} — Ctrl-R to reconnect"), true);
                 }
             }
+            Event::History { gen, conversation_id, limit, result } if gen == self.gen && self.current.as_deref() == Some(conversation_id.as_str()) => {
+                self.loading_history = false;
+                match result {
+                    Ok((messages, has_more)) => {
+                        // One page, rebased: persisted rows replace by identity in
+                        // history order, live-only rows stay after them. Events are
+                        // applied in order on this thread, so a stale page cannot
+                        // drop newer live fragments.
+                        self.acc.rebase(&messages, true);
+                        self.history_limit = limit;
+                        self.has_more = has_more;
+                        self.notice = None;
+                    }
+                    Err(e) => self.note(format!("load older failed: {e}"), true),
+                }
+            }
+            Event::Renamed(Ok((id, title))) => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+                    t.title = title;
+                }
+                self.note("renamed", false);
+                let _ = self.tx.send(Cmd::Catalog);
+            }
+            Event::Renamed(Err(e)) => self.note(format!("rename failed: {e}"), true),
+            Event::Archived(Ok(id)) => {
+                self.threads.retain(|t| t.id != id);
+                self.note("archived", false);
+                if self.current.as_deref() == Some(id.as_str()) {
+                    if let Some(pin) = self.registry.pin.clone() {
+                        self.current = None;
+                        self.open(pin);
+                    }
+                }
+                let _ = self.tx.send(Cmd::Catalog);
+            }
+            Event::Archived(Err(e)) => self.note(format!("archive failed: {e}"), true),
             Event::Notice(s) => self.note(s, false),
             _ => {} // stale generation
         }
@@ -271,10 +323,55 @@ impl App {
         let _ = self.tx.send(Cmd::Send { gen: self.gen, text, otid });
     }
 
+    fn load_older(&mut self) {
+        if self.loading_history || !self.can_send {
+            return;
+        }
+        if !self.has_more || self.history_limit >= crate::worker::HISTORY_CAP {
+            self.note(if self.has_more { "history is bounded at the 1,000 newest messages" } else { "no older messages" }, false);
+            return;
+        }
+        self.loading_history = true;
+        let limit = crate::worker::next_history_limit(self.history_limit);
+        self.note(format!("loading the {limit} newest messages…"), false);
+        let _ = self.tx.send(Cmd::LoadOlder { gen: self.gen, limit });
+    }
+
+    fn on_prompt_key(&mut self, k: KeyEvent) {
+        let Some(prompt) = self.prompt.as_mut() else { return };
+        match (prompt, k.code) {
+            (_, KeyCode::Esc) => self.prompt = None,
+            (Prompt::Rename { buf, .. }, KeyCode::Backspace) => {
+                buf.pop();
+            }
+            (Prompt::Rename { buf, .. }, KeyCode::Char(c)) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
+            (Prompt::Rename { id, buf }, KeyCode::Enter) => {
+                match crate::worker::clean_summary(buf) {
+                    Some(summary) => {
+                        let _ = self.tx.send(Cmd::Rename { conversation_id: id.clone(), summary });
+                        self.prompt = None;
+                    }
+                    None => self.note("a title is required", true),
+                }
+            }
+            (Prompt::Archive { id, .. }, KeyCode::Char('y')) => {
+                let _ = self.tx.send(Cmd::Archive { conversation_id: id.clone() });
+                self.prompt = None;
+            }
+            (Prompt::Archive { .. }, _) => self.prompt = None,
+            _ => {}
+        }
+    }
+
     pub fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.prompt.is_some() && !(ctrl && matches!(k.code, KeyCode::Char('c'))) {
+            self.on_prompt_key(k);
+            return;
+        }
         match (k.code, ctrl) {
             (KeyCode::Char('c') | KeyCode::Char('q'), true) => self.quit = true,
+            (KeyCode::Char('o'), true) => self.load_older(),
             (KeyCode::Char('r'), true) => {
                 let _ = self.tx.send(Cmd::Catalog);
                 if let Some(id) = self.current.clone() {
@@ -302,6 +399,20 @@ impl App {
                         let id = t.id.clone();
                         self.open(id);
                         self.focus = Focus::Composer;
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(t) = self.list.selected().and_then(|i| self.threads.get(i)) {
+                        self.prompt = Some(Prompt::Rename { id: t.id.clone(), buf: t.title.clone() });
+                    }
+                }
+                KeyCode::Char('a') => {
+                    if let Some(t) = self.list.selected().and_then(|i| self.threads.get(i)) {
+                        if t.pinned || self.registry.pin.as_deref() == Some(t.id.as_str()) {
+                            self.note("the porch pin cannot be archived", true);
+                        } else {
+                            self.prompt = Some(Prompt::Archive { id: t.id.clone(), title: t.title.clone() });
+                        }
                     }
                 }
                 _ => {}
@@ -366,8 +477,8 @@ impl App {
 
     fn transcript_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut out: Vec<Line<'static>> = Vec::new();
-        if self.has_more {
-            out.push(Line::styled(format!("… showing the {} newest messages", crate::worker::HISTORY_LIMIT), Style::default().fg(DIM)));
+        if let Some(h) = history_header(self.has_more, self.history_limit, self.loading_history) {
+            out.push(Line::styled(h, Style::default().fg(DIM)));
             out.push(Line::raw(""));
         }
         for row in self.acc.rows() {
@@ -429,11 +540,16 @@ impl App {
         let title = if self.turn_running {
             " puck is replying… "
         } else if self.can_send {
-            " message · Enter send · Alt-Enter newline · Tab threads "
+            " message · Enter send · Alt-Enter newline · Tab threads · Ctrl-O older "
         } else {
             " offline · Ctrl-R reconnect "
         };
-        let p = Paragraph::new(self.composer.clone())
+        let (text, title, border) = match &self.prompt {
+            Some(Prompt::Rename { buf, .. }) => (buf.clone(), " rename thread · Enter save · Esc cancel ".to_string(), AMBER),
+            Some(Prompt::Archive { title, .. }) => (format!("Archive \"{title}\"? y = archive, any other key cancels"), " archive thread ".to_string(), RED),
+            None => (self.composer.clone(), title.to_string(), border),
+        };
+        let p = Paragraph::new(text)
             .block(Block::default().borders(Borders::TOP | Borders::BOTTOM).border_style(Style::default().fg(border)).title(title))
             .style(Style::default().bg(CHARCOAL2).fg(CREAM))
             .wrap(ratatui::widgets::Wrap { trim: false });
@@ -457,7 +573,7 @@ impl App {
             (None, Some(w)) => format!("ctx —/{}", k(w)),
             _ => "ctx —".into(),
         };
-        let turn = |label: &str, u: &Usage| match (u.prompt_tokens, u.completion_tokens) {
+        let turn = |label: &str, u: &Usage| match (input_tokens(u), u.completion_tokens) {
             (None, None) => format!("{label} —"),
             (p, c) => format!(
                 "{label} {} in / {} out",
@@ -495,6 +611,43 @@ impl App {
         }
         lines
     }
+}
+
+/// Input shown on the strip: the server splits uncached `prompt_tokens` from
+/// `cached_input_tokens` (live: 98 + 26,560); the recorded decision is to show
+/// the total.
+pub fn input_tokens(u: &Usage) -> Option<u64> {
+    match (u.prompt_tokens, u.cached_input_tokens) {
+        (None, None) => None,
+        (p, c) => Some(p.unwrap_or(0) + c.unwrap_or(0)),
+    }
+}
+
+/// The line above the transcript about how much history is shown.
+pub fn history_header(has_more: bool, limit: u64, loading: bool) -> Option<String> {
+    if loading {
+        return Some("… loading older messages".into());
+    }
+    if !has_more {
+        return None;
+    }
+    if limit >= crate::worker::HISTORY_CAP {
+        Some(format!("history bounded: showing the newest {} messages (web cap)", fmt_thousands(limit)))
+    } else {
+        Some(format!("… showing the newest {limit} messages · Ctrl-O loads older"))
+    }
+}
+
+fn fmt_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn k(n: u64) -> String {
@@ -592,5 +745,28 @@ mod tests {
     fn wraps() {
         assert_eq!(wrap("aaa bbb ccc", 8), vec!["aaa bbb", "ccc"]);
         assert_eq!(wrap("x\ny", 8), vec!["x", "y"]);
+    }
+
+    #[test]
+    fn input_total_is_prompt_plus_cached() {
+        // Live run local-run-405: prompt 98, cached 26,560.
+        let u = Usage { prompt_tokens: Some(98), cached_input_tokens: Some(26560), ..Default::default() };
+        assert_eq!(input_tokens(&u), Some(26658));
+        // Two-run aggregate from local-conv-380: 26,717 + 26,560.
+        let agg = Usage { prompt_tokens: Some(26717), cached_input_tokens: Some(26560), ..Default::default() };
+        assert_eq!(input_tokens(&agg), Some(53277));
+        assert_eq!(input_tokens(&Usage { prompt_tokens: Some(5), ..Default::default() }), Some(5));
+        assert_eq!(input_tokens(&Usage::default()), None);
+    }
+
+    #[test]
+    fn history_paging_and_bounded_header() {
+        use crate::worker::next_history_limit;
+        let pages: Vec<u64> = std::iter::successors(Some(100u64), |&l| (l < 1000).then(|| next_history_limit(l))).collect();
+        assert_eq!(pages, vec![100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]);
+        assert_eq!(next_history_limit(1000), 1000);
+        assert_eq!(history_header(false, 100, false), None);
+        assert_eq!(history_header(true, 300, false).unwrap(), "… showing the newest 300 messages · Ctrl-O loads older");
+        assert_eq!(history_header(true, 1000, false).unwrap(), "history bounded: showing the newest 1,000 messages (web cap)");
     }
 }
