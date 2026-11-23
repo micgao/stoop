@@ -35,6 +35,19 @@
           type = "app";
           program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat}/bin/porch-chat";
         };
+        # `nix run .#install` installs the static build to ~/.local/bin with a
+        # rollback copy (porch-chat.bak); `nix run .#install -- --rollback`
+        # swaps back. Same logic as scripts/install.sh, binary baked in.
+        install = {
+          type = "app";
+          program = toString (pkgs.writeShellScript "porch-chat-install" ''
+            set -euo pipefail
+            for a in "$@"; do
+              if [ "$a" = "--rollback" ]; then exec ${pkgs.bash}/bin/bash ${./scripts/install.sh} "$@"; fi
+            done
+            exec ${pkgs.bash}/bin/bash ${./scripts/install.sh} --from ${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat-static}/bin/porch-chat "$@"
+          '');
+        };
         default = porch-chat;
       });
 
