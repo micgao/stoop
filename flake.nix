@@ -7,19 +7,24 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      mkPorchChat = pkgs: pkgs.rustPlatform.buildRustPackage {
+        pname = "porch-chat";
+        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+        src = pkgs.lib.cleanSource ./.;
+        cargoLock.lockFile = ./Cargo.lock;
+        meta = {
+          description = "Standalone household terminal client for Puck";
+          mainProgram = "porch-chat";
+        };
+      };
     in
     {
       packages = forAll (pkgs: rec {
-        porch-chat = pkgs.rustPlatform.buildRustPackage {
-          pname = "porch-chat";
-          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
-          src = pkgs.lib.cleanSource ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          meta = {
-            description = "Standalone household terminal client for Puck";
-            mainProgram = "porch-chat";
-          };
-        };
+        porch-chat = mkPorchChat pkgs;
+        # Break-glass binary: static musl (x86_64-unknown-linux-musl on
+        # x86_64), no dynamic dependencies. The musl toolchain is nixpkgs
+        # pkgsStatic (substituted from the binary cache, not built).
+        porch-chat-static = mkPorchChat pkgs.pkgsStatic;
         default = porch-chat;
       });
 
