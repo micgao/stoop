@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use crate::state::{choose_initial, LocalState, Registry};
+use crate::state::{choose_initial, now_ms, LocalState, PendingCreate, Registry};
 use crate::transcript::{Accumulator, Kind, Row, SdkMsg, ToolStatus};
 use crate::worker::{Cmd, Event, Thread, Usage};
 
@@ -63,6 +63,13 @@ pub struct App {
     history_limit: u64,
     loading_history: bool,
     prompt: Option<Prompt>,
+    /// First-send creation in flight, or an uncertain one being resolved.
+    creating: bool,
+    resolving: bool,
+    /// The draft (and its otid) waiting for its new thread to open.
+    first_send: Option<(String, String)>,
+    /// Created on the server but not yet saved to local state.
+    unregistered_id: Option<String>,
     conn: Conn,
     loop_status: Option<String>,
     model: Option<String>,
@@ -99,6 +106,10 @@ impl App {
             history_limit: crate::worker::HISTORY_LIMIT,
             loading_history: false,
             prompt: None,
+            creating: false,
+            resolving: false,
+            first_send: None,
+            unregistered_id: None,
             conn: Conn::Connecting,
             loop_status: None,
             model: None,
@@ -119,15 +130,9 @@ impl App {
     pub fn skip_initial_open(&mut self) {
         self.initial_open_done = true;
     }
-    pub fn open_thread(&mut self, id: String) {
-        self.open(id);
-    }
     pub fn submit(&mut self, text: &str) {
         self.composer = text.to_string();
         self.send();
-    }
-    pub fn ready(&self) -> bool {
-        self.can_send
     }
     pub fn replying(&self) -> bool {
         self.turn_running
@@ -141,8 +146,20 @@ impl App {
     pub fn rows(&self) -> Vec<Row> {
         self.acc.rows().cloned().collect()
     }
-    pub fn state_mut(&mut self) -> &mut LocalState {
-        &mut self.state
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+    pub fn current_id(&self) -> Option<String> {
+        self.current.clone()
+    }
+    pub fn composer_empty(&self) -> bool {
+        self.composer.is_empty()
+    }
+    pub fn pending_create_recorded(&self) -> bool {
+        self.state.pending_create.is_some()
+    }
+    pub fn is_registered(&self, id: &str) -> bool {
+        self.state.created_conversation_ids.iter().any(|c| c == id) && self.state.pending_create.is_none()
     }
 
     fn open(&mut self, id: String) {
@@ -179,7 +196,18 @@ impl App {
                     let ids: Vec<String> = self.threads.iter().map(|t| t.id.clone()).collect();
                     match choose_initial(self.state.last_conversation_id.as_deref(), &ids, self.registry.pin.as_deref()) {
                         Some(id) => self.open(id),
-                        None => self.note("no porch thread configured (set PUCK_PORCH_CONVERSATION_ID)", true),
+                        None => {
+                            self.new_thread();
+                            self.note("no porch pin configured: your first message creates a thread", false);
+                        }
+                    }
+                    // A create left uncertain by an earlier run: resolve it now so
+                    // it is found before anything is created again.
+                    if let Some(intent) = self.state.pending_create.clone() {
+                        if !self.resolving {
+                            self.resolving = true;
+                            let _ = self.tx.send(Cmd::ResolveCreate { intent });
+                        }
                     }
                 }
                 self.sync_selection();
@@ -208,8 +236,58 @@ impl App {
                     self.notice = None;
                 }
                 self.sync_selection();
+                if let Some((text, otid)) = self.first_send.take() {
+                    // The new thread is created, registered and open: send now.
+                    self.composer.clear();
+                    self.send_existing(text, otid);
+                }
+            }
+            Event::Created(Ok(id)) => {
+                self.creating = false;
+                self.register_created(id);
+            }
+            Event::Created(Err(f)) => {
+                self.creating = false;
+                if f.uncertain {
+                    // It may exist: keep the intent and resolve before any retry.
+                    self.resolving = true;
+                    if let Some(intent) = self.state.pending_create.clone() {
+                        let _ = self.tx.send(Cmd::ResolveCreate { intent });
+                    }
+                    self.note(format!("thread creation outcome unknown ({}); checking the catalog — draft kept", f.error), true);
+                } else {
+                    self.state.pending_create = None;
+                    let _ = self.state.save(&self.state_path);
+                    self.first_send = None;
+                    self.note(format!("could not create the thread: {} — draft kept", f.error), true);
+                }
+            }
+            Event::CreateResolved(r) => {
+                self.resolving = false;
+                match r {
+                    Ok(Some(id)) => {
+                        self.note(format!("found the thread created earlier ({id})"), false);
+                        self.register_created(id);
+                    }
+                    Ok(None) => {
+                        self.state.pending_create = None;
+                        let _ = self.state.save(&self.state_path);
+                        let pending = self.first_send.take();
+                        if let Some((text, _)) = pending {
+                            // Settled: it was never created, so a create is safe now.
+                            self.first_send_create(text);
+                        } else {
+                            self.note("the earlier thread creation did not go through", false);
+                        }
+                    }
+                    Err(e) => {
+                        self.first_send = None;
+                        self.note(format!("could not resolve the earlier thread creation: {e} — press Enter to check again (draft kept)"), true);
+                    }
+                }
             }
             Event::OpenFailed { gen, error } if gen == self.gen => {
+                self.first_send = None;
                 self.conn = Conn::Offline;
                 self.can_send = false;
                 self.note(format!("open failed: {error} — Ctrl-R to retry (draft kept)"), true);
@@ -305,6 +383,93 @@ impl App {
         if text.is_empty() {
             return;
         }
+        if self.current.is_none() {
+            self.first_send_create(text);
+            return;
+        }
+        self.send_existing(text, new_otid());
+    }
+
+    /// Ctrl-N: no conversation selected; the first send creates one.
+    pub fn new_thread(&mut self) {
+        if self.turn_running || self.creating || self.resolving {
+            self.note("wait for the current reply or creation to finish", true);
+            return;
+        }
+        self.gen += 1;
+        self.current = None;
+        self.acc.reset();
+        self.has_more = false;
+        self.turn_usage = None;
+        self.loop_status = None;
+        self.can_send = false;
+        self.first_send = None;
+        self.focus = Focus::Composer;
+        let _ = self.tx.send(Cmd::Close);
+        self.note("new thread: your first message creates it", false);
+    }
+
+    /// DESIGN thread catalog: record the intent, create, register, then send.
+    /// The draft stays in the composer until the turn is actually sent.
+    fn first_send_create(&mut self, text: String) {
+        if self.creating || self.resolving {
+            self.note("still creating the thread…", false);
+            return;
+        }
+        if let Some(id) = self.unregistered_id.take() {
+            self.first_send = Some((text, new_otid()));
+            self.register_created(id);
+            return;
+        }
+        if let Some(intent) = self.state.pending_create.clone() {
+            // An earlier create is unresolved: settle it before creating again.
+            self.resolving = true;
+            self.first_send = Some((text, new_otid()));
+            self.note("checking whether the earlier thread creation went through…", false);
+            let _ = self.tx.send(Cmd::ResolveCreate { intent });
+            return;
+        }
+        let title = title_from_draft(&text);
+        self.state.pending_create = Some(PendingCreate { title: title.clone(), started_at_ms: now_ms() });
+        if let Err(e) = self.state.save(&self.state_path) {
+            self.state.pending_create = None;
+            self.note(format!("cannot record the new thread locally ({}); draft kept", e.kind()), true);
+            return;
+        }
+        self.creating = true;
+        self.first_send = Some((text, new_otid()));
+        self.note("creating thread…", false);
+        let _ = self.tx.send(Cmd::Create { summary: title });
+    }
+
+    /// Register a created thread in local state, then open it; the pending
+    /// first send goes out on `Opened`.
+    fn register_created(&mut self, id: String) {
+        let intent = self.state.pending_create.take();
+        let was_member = self.state.created_conversation_ids.contains(&id);
+        if !was_member {
+            self.state.created_conversation_ids.push(id.clone());
+        }
+        if let Err(e) = self.state.save(&self.state_path) {
+            // Registration cannot finish: keep the draft, do not send; the next
+            // Enter retries registering this id (never a second create).
+            self.state.pending_create = intent;
+            if !was_member {
+                self.state.created_conversation_ids.retain(|c| c != &id);
+            }
+            self.unregistered_id = Some(id.clone());
+            self.first_send = None;
+            self.note(format!("created {id} but could not register it ({}); draft kept", e.kind()), true);
+            return;
+        }
+        if !self.registry.threads.contains(&id) {
+            self.registry.threads.push(id.clone());
+        }
+        let _ = self.tx.send(Cmd::Catalog);
+        self.open(id);
+    }
+
+    fn send_existing(&mut self, text: String, otid: String) {
         if !self.can_send {
             self.note("not connected — Ctrl-R to reconnect (draft kept)", true);
             return;
@@ -313,7 +478,6 @@ impl App {
             self.note("a reply is already in progress", true);
             return;
         }
-        let otid = new_otid();
         self.acc.add_user(&text, &otid);
         self.attempt_mark = self.acc.len();
         self.turn_running = true;
@@ -372,6 +536,7 @@ impl App {
         match (k.code, ctrl) {
             (KeyCode::Char('c') | KeyCode::Char('q'), true) => self.quit = true,
             (KeyCode::Char('o'), true) => self.load_older(),
+            (KeyCode::Char('n'), true) => self.new_thread(),
             (KeyCode::Char('r'), true) => {
                 let _ = self.tx.send(Cmd::Catalog);
                 if let Some(id) = self.current.clone() {
@@ -539,8 +704,12 @@ impl App {
         let border = if self.focus == Focus::Composer { AMBER } else { CHARCOAL3 };
         let title = if self.turn_running {
             " puck is replying… "
+        } else if self.creating || self.resolving {
+            " creating thread… (draft kept) "
+        } else if self.current.is_none() {
+            " new thread · Enter creates it and sends · Tab threads "
         } else if self.can_send {
-            " message · Enter send · Alt-Enter newline · Tab threads · Ctrl-O older "
+            " message · Enter send · Alt-Enter newline · Tab threads · Ctrl-O older · Ctrl-N new "
         } else {
             " offline · Ctrl-R reconnect "
         };
@@ -610,6 +779,18 @@ impl App {
             lines.push(Line::styled(format!(" {}", one_line(n, width.saturating_sub(2))), Style::default().fg(if *err { RED } else { AMBER })));
         }
         lines
+    }
+}
+
+/// New-thread title from the first message (the web chat does the same);
+/// "Porch" is reserved for the pin.
+pub fn title_from_draft(text: &str) -> String {
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let t = crate::worker::clean_summary(first).map(|t| t.chars().take(60).collect::<String>()).unwrap_or_default();
+    if t.is_empty() || t.eq_ignore_ascii_case("porch") {
+        "New conversation".into()
+    } else {
+        t
     }
 }
 
@@ -768,5 +949,96 @@ mod tests {
         assert_eq!(history_header(false, 100, false), None);
         assert_eq!(history_header(true, 300, false).unwrap(), "… showing the newest 300 messages · Ctrl-O loads older");
         assert_eq!(history_header(true, 1000, false).unwrap(), "history bounded: showing the newest 1,000 messages (web cap)");
+    }
+
+    fn harness(tag: &str) -> (App, std::sync::mpsc::Receiver<Cmd>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("porch-chat-app-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reg = Registry { pin: Some("local-conv-361".into()), threads: vec![] };
+        let mut app = App::new(tx, reg, LocalState::default(), path.clone());
+        app.skip_initial_open();
+        (app, rx, dir)
+    }
+
+    fn drain(rx: &std::sync::mpsc::Receiver<Cmd>) -> Vec<Cmd> {
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn first_send_creates_registers_then_sends() {
+        let (mut app, rx, dir) = harness("ok");
+        app.new_thread();
+        drain(&rx);
+        app.submit("hello puck\nsecond line");
+        let cmds = drain(&rx);
+        assert!(matches!(cmds.as_slice(), [Cmd::Create { summary }] if summary == "hello puck"));
+        assert!(app.pending_create_recorded(), "intent written before create");
+        assert!(!app.composer_empty(), "draft kept until the thread exists");
+        // Intent is on disk, not only in memory.
+        assert!(LocalState::load(&dir.join("state.json")).pending_create.is_some());
+
+        app.on_event(Event::Created(Ok("local-conv-500".into())));
+        assert!(app.is_registered("local-conv-500"));
+        assert_eq!(LocalState::load(&dir.join("state.json")).created_conversation_ids, vec!["local-conv-500".to_string()]);
+        let cmds = drain(&rx);
+        let gen = cmds.iter().find_map(|c| match c { Cmd::Open { conversation_id, gen } if conversation_id == "local-conv-500" => Some(*gen), _ => None }).expect("opens the new thread");
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::Send { .. })), "no send before the thread is open");
+
+        app.on_event(Event::Opened { gen, conversation_id: "local-conv-500".into(), model: None, context_window: None, messages: vec![], has_more: false });
+        let cmds = drain(&rx);
+        assert!(matches!(cmds.as_slice(), [Cmd::Send { text, .. }] if text == "hello puck\nsecond line"));
+        assert!(app.composer_empty() && app.replying());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn certain_failure_keeps_draft_and_clears_intent() {
+        let (mut app, rx, dir) = harness("certain");
+        app.new_thread();
+        app.submit("draft");
+        drain(&rx);
+        app.on_event(Event::Created(Err(crate::worker::CreateFailure { error: "App Server unreachable".into(), uncertain: false })));
+        assert!(!app.pending_create_recorded());
+        assert!(!app.composer_empty());
+        assert!(drain(&rx).is_empty(), "no resolve, no retry, no send");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn uncertain_failure_resolves_before_any_second_create() {
+        let (mut app, rx, dir) = harness("uncertain");
+        app.new_thread();
+        app.submit("draft");
+        drain(&rx);
+        app.on_event(Event::Created(Err(crate::worker::CreateFailure { error: "timed out".into(), uncertain: true })));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::ResolveCreate { intent }] if intent.title == "draft"));
+        assert!(app.pending_create_recorded() && !app.composer_empty());
+        // Enter again while resolving: still no create.
+        app.submit("draft");
+        assert!(drain(&rx).is_empty());
+        // Resolved as "never created": now (and only now) a create is safe.
+        app.on_event(Event::CreateResolved(Ok(None)));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Create { .. }]));
+        // Resolved as found instead: register and open, no second create.
+        let (mut app2, rx2, dir2) = harness("found");
+        app2.new_thread();
+        app2.submit("draft");
+        app2.on_event(Event::Created(Err(crate::worker::CreateFailure { error: "timed out".into(), uncertain: true })));
+        drain(&rx2);
+        app2.on_event(Event::CreateResolved(Ok(Some("local-conv-501".into()))));
+        let cmds = drain(&rx2);
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::Create { .. })));
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::Open { conversation_id, .. } if conversation_id == "local-conv-501")));
+        assert!(app2.is_registered("local-conv-501"));
+        let _ = (std::fs::remove_dir_all(dir), std::fs::remove_dir_all(dir2));
+    }
+
+    #[test]
+    fn draft_titles() {
+        assert_eq!(title_from_draft("  \nhello there\nmore"), "hello there");
+        assert_eq!(title_from_draft("Porch"), "New conversation");
+        assert_eq!(title_from_draft(&"x".repeat(90)).len(), 60);
     }
 }

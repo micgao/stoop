@@ -160,9 +160,10 @@ fn probe(cfg: &config::Config) -> i32 {
         let r = c.request("conversation_retrieve", json!({"conversation_id": pin}), "conversation_retrieve_response", &mut sink)?;
         let conv = transport::ensure(&r, "conversation", "conversation_retrieve")?;
         println!(
-            "conversation_retrieve: agent_matches={} archived={}",
+            "conversation_retrieve: agent_matches={} archived={} created_at={}",
             conv.get("agent_id").and_then(Value::as_str) == Some(cfg.agent_id.as_str()),
-            conv["archived"]
+            conv["archived"],
+            conv["created_at"]
         );
         let r = c.request(
             "conversation_messages_list",
@@ -219,7 +220,7 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
     use worker::{Cmd, Event};
 
     let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
-    let mut local = state::LocalState::load(&cfg.state_file);
+    let local = state::LocalState::load(&cfg.state_file);
     let prior_last = local.last_conversation_id.clone();
     registry.threads.extend(local.created_conversation_ids.iter().cloned());
     let existing = registry.members();
@@ -264,62 +265,62 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
 
     let mut code = 1;
     'run: {
-        // 1. Create the dedicated spike thread.
-        let _ = cmd_tx.send(Cmd::Create { summary: "porch-chat spike (safe to ignore)".into() });
-        let mut created: Option<String> = None;
-        if !pump!(30, |e| {
-            match e {
-                Event::Created(r) => {
-                    match r {
-                        Ok(id) => created = Some(id),
-                        Err(err) => log.push(format!("create error: {err}")),
-                    }
-                    true
-                }
-                other => {
-                    app.on_event(other);
-                    false
-                }
-            }
-        }) || created.is_none()
-        {
-            fail("conversation_create did not succeed".into(), &mut log);
-            break 'run;
-        }
-        let id = created.unwrap();
-        if existing.contains(&id) || cfg.porch_conversation_id.as_deref() == Some(id.as_str()) {
-            fail(format!("created id {id} collides with an existing thread; refusing to send"), &mut log);
-            break 'run;
-        }
-        log.push(format!("{} created {id}", stamp(&t0)));
-        local.created_conversation_ids.push(id.clone());
-        app.state_mut().created_conversation_ids.push(id.clone());
-        if let Err(e) = local.save(&cfg.state_file) {
-            fail(format!("could not register in local state: {}", e.kind()), &mut log);
-        }
-
-        // 2. Open it (retrieve, runtime_start, 100 newest).
-        app.open_thread(id.clone());
-        if !pump!(30, |e| {
-            let opened = matches!(&e, Event::Opened { .. });
-            let failed = matches!(&e, Event::OpenFailed { .. });
-            app.on_event(e);
-            opened || failed
-        }) || !app.ready()
-        {
-            fail(format!("open failed: {:?}", app.notice_text()), &mut log);
-            break 'run;
-        }
-        log.push(format!("{} opened {id} (session ready)", stamp(&t0)));
-
-        // 3. One live turn.
+        // 1–3. Composer-first-send: Ctrl-N (no conversation selected), type,
+        // Enter. The app records the intent, creates via the wire, registers in
+        // local state, opens, and only then sends the draft.
         let msg = message.unwrap_or_else(|| {
-            "This is an automated check from the new porch-chat terminal client, in a throwaway thread. \
+            "porch-chat spike (safe to ignore)\nThis is an automated check from the new porch-chat terminal client, in a throwaway thread. \
              Please reply with one short sentence, and nothing else."
                 .to_string()
         });
+        app.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char('n'), crossterm::event::KeyModifiers::CONTROL));
         app.submit(&msg);
-        log.push(format!("{} sent input/create_message (user row rendered optimistically)", stamp(&t0)));
+        log.push(format!("{} Ctrl-N + Enter: pending_create recorded={} (draft kept in composer)", stamp(&t0), app.pending_create_recorded()));
+        let mut created: Option<String> = None;
+        let mut collided = false;
+        let started = pump!(60, |e| {
+            match e {
+                Event::Created(Ok(id)) => {
+                    // Safety: the only send target is the id this create returns.
+                    if existing.contains(&id) || cfg.porch_conversation_id.as_deref() == Some(id.as_str()) {
+                        collided = true;
+                        true
+                    } else {
+                        log.push(format!("{} conversation_create → {id}", stamp(&t0)));
+                        created = Some(id.clone());
+                        app.on_event(Event::Created(Ok(id)));
+                        log.push(format!("{}   registered in local state={}", stamp(&t0), app.is_registered(created.as_deref().unwrap())));
+                        false
+                    }
+                }
+                Event::Created(Err(f)) => {
+                    log.push(format!("{} create failed: {} uncertain={}", stamp(&t0), f.error, f.uncertain));
+                    app.on_event(Event::Created(Err(f)));
+                    true
+                }
+                other => {
+                    let opened = matches!(&other, Event::Opened { .. });
+                    app.on_event(other);
+                    if opened {
+                        log.push(format!("{} opened {:?}; first send dispatched={}", stamp(&t0), app.current_id(), app.replying()));
+                    }
+                    app.replying()
+                }
+            }
+        });
+        if collided {
+            fail("created id collides with an existing thread; refusing to send".into(), &mut log);
+            break 'run;
+        }
+        let Some(id) = created else {
+            fail(format!("first-send creation failed: {:?}", app.notice_text()), &mut log);
+            break 'run;
+        };
+        if !started || app.current_id().as_deref() != Some(id.as_str()) {
+            fail(format!("first send did not start in {id}: {:?}", app.notice_text()), &mut log);
+            break 'run;
+        }
+        log.push(format!("{} sent input/create_message into {id} (composer cleared={})", stamp(&t0), app.composer_empty()));
         let settled = pump!(240, |e| {
             let label = match &e {
                 Event::Delta { msg, .. } => Some(format!("delta→{}", delta_label(msg))),
@@ -371,7 +372,7 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
 
         // 4b. Load Older over the live socket (a fresh thread has no more).
         app.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char('o'), crossterm::event::KeyModifiers::CONTROL));
-        let _ = cmd_tx.send(Cmd::LoadOlder { gen: 1, limit: worker::next_history_limit(worker::HISTORY_LIMIT) });
+        let _ = cmd_tx.send(Cmd::LoadOlder { gen: app.generation(), limit: worker::next_history_limit(worker::HISTORY_LIMIT) });
         pump!(30, |e| {
             let done = matches!(&e, Event::History { .. });
             if let Event::History { limit, result, .. } = &e {

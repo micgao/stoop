@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::approval::{Approvals, Handled};
 use crate::config::{self, Config};
 use crate::lease::Lease;
-use crate::state::Registry;
+use crate::state::{parse_iso_utc_ms, PendingCreate, Registry};
 use crate::transcript::{transform_stream_delta, SdkMsg};
 use crate::transport::{ensure, error_text, Conn};
 
@@ -25,8 +25,11 @@ pub enum Cmd {
     Create { summary: String },
     Archive { conversation_id: String },
     Rename { conversation_id: String, summary: String },
+    ResolveCreate { intent: PendingCreate },
     /// Load Older: re-fetch one larger newest-first page (`limit`).
     LoadOlder { gen: u64, limit: u64 },
+    /// Drop the live session (new-thread mode).
+    Close,
     Quit,
 }
 
@@ -64,7 +67,9 @@ pub enum Event {
     SendFailed { gen: u64, error: String },
     Notice(String),
     Disconnected { gen: u64, error: String },
-    Created(Result<String, String>),
+    Created(Result<String, CreateFailure>),
+    /// Outcome of resolving an uncertain create: `Some(id)` found, `None` not created.
+    CreateResolved(Result<Option<String>, String>),
     Archived(Result<String, String>),
     Renamed(Result<(String, String), String>),
     History { gen: u64, conversation_id: String, limit: u64, result: Result<(Vec<Value>, bool), String> },
@@ -208,6 +213,11 @@ impl Worker {
             };
             match cmd {
                 Some(Cmd::Quit) => break,
+                Some(Cmd::Close) => {
+                    if let Some(live) = self.live.take() {
+                        live.conn.close();
+                    }
+                }
                 Some(Cmd::Catalog) => {
                     let r = self.catalog();
                     self.emit(Event::Catalog(r));
@@ -217,6 +227,10 @@ impl Worker {
                 Some(Cmd::Create { summary }) => {
                     let r = self.create(summary);
                     self.emit(Event::Created(r));
+                }
+                Some(Cmd::ResolveCreate { intent }) => {
+                    let r = self.resolve_create(intent);
+                    self.emit(Event::CreateResolved(r));
                 }
                 Some(Cmd::Rename { conversation_id, summary }) => {
                     let r = self.rename(conversation_id, summary);
@@ -629,10 +643,13 @@ impl Worker {
 
 impl Worker {
     /// `conversation_create` with `body:{agent_id, summary}` (SDK
-    /// `conversationCreateBody`; undefined fields are dropped by JSON). The new
-    /// id joins the in-memory registry so it can be opened.
-    fn create(&mut self, summary: String) -> Result<String, String> {
-        let mut conn = self.connect("create")?;
+    /// `conversationCreateBody`). The new id joins the in-memory registry.
+    /// A failure is *uncertain* when the request reached the server but no
+    /// answer came back: the thread may exist, so the caller must resolve it
+    /// through the catalog before creating again.
+    fn create(&mut self, summary: String) -> Result<String, CreateFailure> {
+        let certain = |error: String| CreateFailure { error, uncertain: false };
+        let mut conn = self.connect("create").map_err(certain)?;
         let r = conn.request(
             "conversation_create",
             json!({"body": {"agent_id": self.cfg.agent_id, "summary": summary}}),
@@ -640,16 +657,51 @@ impl Worker {
             &mut |_m| None,
         );
         conn.close();
-        let r = r?;
-        let conv = ensure(&r, "conversation", "conversation_create")?;
-        let id = conv.get("id").and_then(Value::as_str).filter(|i| config::is_id(i)).ok_or("conversation_create: no valid id")?;
-        if conv.get("agent_id").and_then(Value::as_str) != Some(self.cfg.agent_id.as_str()) {
-            return Err("conversation_create answered for a different agent".into());
+        let r = r.map_err(|error| {
+            let uncertain = !error.starts_with("send failed");
+            CreateFailure { error, uncertain }
+        })?;
+        if r.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(certain(error_text(&r, "conversation_create")));
+        }
+        let conv = r.get("conversation").filter(|c| c.is_object());
+        let id = conv
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str)
+            .filter(|i| config::is_id(i))
+            .ok_or(CreateFailure { error: "conversation_create: no valid id".into(), uncertain: true })?;
+        if conv.and_then(|c| c.get("agent_id")).and_then(Value::as_str) != Some(self.cfg.agent_id.as_str()) {
+            return Err(certain("conversation_create answered for a different agent".into()));
         }
         if !self.registry.threads.iter().any(|t| t == id) {
             self.registry.threads.push(id.to_string());
         }
         Ok(id.to_string())
+    }
+
+    /// Resolve an uncertain create through the catalog: the agent's newest
+    /// conversations, matched against the recorded intent only.
+    fn resolve_create(&mut self, intent: PendingCreate) -> Result<Option<String>, String> {
+        let mut conn = self.connect("resolve")?;
+        let r = conn.request(
+            "conversation_list",
+            json!({"query": {"agent_id": self.cfg.agent_id, "limit": 100, "order": "desc", "order_by": "created_at"}}),
+            "conversation_list_response",
+            &mut |_m| None,
+        );
+        conn.close();
+        let r = r?;
+        if r.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(error_text(&r, "conversation_list"));
+        }
+        let rows = r.get("conversations").and_then(Value::as_array).cloned().unwrap_or_default();
+        let found = resolve_intent(&rows, &self.cfg.agent_id, &self.registry.members(), &intent, crate::state::now_ms())?;
+        if let Some(id) = &found {
+            if !self.registry.threads.contains(id) {
+                self.registry.threads.push(id.clone());
+            }
+        }
+        Ok(found)
     }
 
     /// `conversation_update` with `body:{archived:true}`. The pin is protected.
@@ -680,6 +732,43 @@ impl Worker {
             return Err("conversation_update did not report archived".into());
         }
         Ok(conversation_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateFailure {
+    pub error: String,
+    pub uncertain: bool,
+}
+
+/// Window around the recorded intent in which a created thread can be ours.
+const RESOLVE_SKEW_MS: i64 = 10_000;
+
+/// Match an uncertain create against the catalog using only the recorded
+/// intent: same agent, unarchived, not already a registry member, exactly the
+/// minted title, created inside [intent start - skew, now + skew]. One match
+/// is ours; none means it was not created; several is ambiguous and is
+/// refused rather than guessed (never adopt by title alone, never the
+/// agent's latest).
+pub fn resolve_intent(rows: &[Value], agent_id: &str, members: &[String], intent: &PendingCreate, now_ms: i64) -> Result<Option<String>, String> {
+    let hits: Vec<String> = rows
+        .iter()
+        .filter(|c| c.get("agent_id").and_then(Value::as_str) == Some(agent_id))
+        .filter(|c| c.get("archived").and_then(Value::as_bool) != Some(true))
+        .filter(|c| c.get("summary").and_then(Value::as_str) == Some(intent.title.as_str()))
+        .filter(|c| {
+            c.get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_utc_ms)
+                .is_some_and(|t| t >= intent.started_at_ms - RESOLVE_SKEW_MS && t <= now_ms + RESOLVE_SKEW_MS)
+        })
+        .filter_map(|c| c.get("id").and_then(Value::as_str).filter(|i| config::is_id(i)).map(str::to_string))
+        .filter(|id| !members.contains(id))
+        .collect();
+    match hits.len() {
+        0 => Ok(None),
+        1 => Ok(hits.into_iter().next()),
+        n => Err(format!("{n} threads match the unresolved creation; not adopting any")),
     }
 }
 
@@ -899,5 +988,24 @@ mod tests {
         assert_eq!(clean_summary("  Porch \n  spike  ").as_deref(), Some("Porch spike"));
         assert_eq!(clean_summary("<system-reminder>x</system-reminder>   "), None);
         assert_eq!(clean_summary(&"a".repeat(100)).unwrap().len(), 80);
+    }
+
+    #[test]
+    fn uncertain_create_resolution() {
+        let intent = PendingCreate { title: "hello puck".into(), started_at_ms: 1_795_371_526_000 };
+        let now = intent.started_at_ms + 30_000;
+        let conv = |id: &str, title: &str, at: &str| json!({"id": id, "agent_id": "a", "summary": title, "created_at": at, "archived": false});
+        let ours = conv("local-conv-9", "hello puck", "2026-11-22T18:18:47.000Z");
+        let older_same_title = conv("local-conv-1", "hello puck", "2026-11-20T10:00:00.000Z");
+        let other_title = conv("local-conv-8", "something else", "2026-11-22T18:18:47.500Z");
+        let rows = vec![ours.clone(), older_same_title, other_title];
+        assert_eq!(resolve_intent(&rows, "a", &[], &intent, now), Ok(Some("local-conv-9".into())));
+        // Already registered (e.g. the pin or a known thread): never adopted.
+        assert_eq!(resolve_intent(&rows, "a", &["local-conv-9".into()], &intent, now), Ok(None));
+        // Wrong agent: no match.
+        assert_eq!(resolve_intent(&rows, "b", &[], &intent, now), Ok(None));
+        // Two candidates in the window: refuse.
+        let twin = conv("local-conv-10", "hello puck", "2026-11-22T18:18:48.000Z");
+        assert!(resolve_intent(&[ours, twin], "a", &[], &intent, now).is_err());
     }
 }
