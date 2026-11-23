@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::approval::{Approvals, Handled};
 use crate::config::{self, Config};
+use crate::lease::Lease;
 use crate::state::Registry;
 use crate::transcript::{transform_stream_delta, SdkMsg};
 use crate::transport::{ensure, error_text, Conn};
@@ -23,6 +24,9 @@ pub enum Cmd {
     Send { gen: u64, text: String, otid: String },
     Create { summary: String },
     Archive { conversation_id: String },
+    Rename { conversation_id: String, summary: String },
+    /// Load Older: re-fetch one larger newest-first page (`limit`).
+    LoadOlder { gen: u64, limit: u64 },
     Quit,
 }
 
@@ -62,6 +66,8 @@ pub enum Event {
     Disconnected { gen: u64, error: String },
     Created(Result<String, String>),
     Archived(Result<String, String>),
+    Renamed(Result<(String, String), String>),
+    History { gen: u64, conversation_id: String, limit: u64, result: Result<(Vec<Value>, bool), String> },
     /// One line per live frame (spike tracing only; shapes, not content).
     Trace(String),
 }
@@ -147,6 +153,8 @@ struct Live {
     /// Pending approval-recovery `sync` request id.
     recovery: Option<String>,
     recovering: bool,
+    /// Cross-instance send lease, held through a turn or a recovery.
+    lease: Option<Lease>,
 }
 
 pub struct Worker {
@@ -158,11 +166,13 @@ pub struct Worker {
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
     live: Option<Live>,
+    lock_dir: std::path::PathBuf,
 }
 
 impl Worker {
     pub fn new(cfg: Config, registry: Registry, permission_mode: Option<String>, rx: Receiver<Cmd>, tx: Sender<Event>) -> Self {
-        Worker { cfg, registry, permission_mode, approvals: Approvals::default(), trace: false, rx, tx, live: None }
+        let lock_dir = crate::lease::lock_dir(&cfg.state_file);
+        Worker { cfg, registry, permission_mode, approvals: Approvals::default(), trace: false, rx, tx, live: None, lock_dir }
     }
 
     fn emit(&self, e: Event) {
@@ -208,6 +218,11 @@ impl Worker {
                     let r = self.create(summary);
                     self.emit(Event::Created(r));
                 }
+                Some(Cmd::Rename { conversation_id, summary }) => {
+                    let r = self.rename(conversation_id, summary);
+                    self.emit(Event::Renamed(r));
+                }
+                Some(Cmd::LoadOlder { gen, limit }) => self.load_older(gen, limit),
                 Some(Cmd::Archive { conversation_id }) => {
                     let r = self.archive(conversation_id);
                     self.emit(Event::Archived(r));
@@ -378,6 +393,7 @@ impl Worker {
                     usage: None,
                     recovery: None,
                     recovering: false,
+                    lease: None,
                 });
                 self.emit(Event::Opened { gen, conversation_id, model, context_window, messages, has_more });
                 for m in buffered {
@@ -397,6 +413,18 @@ impl Worker {
         if live.turn.is_some() {
             self.emit(Event::SendFailed { gen, error: "a reply is already in progress".into() });
             return;
+        }
+        // One live doorway: take this conversation's lease (or keep the one a
+        // recovery holds) before writing anything.
+        if live.lease.is_none() {
+            match crate::lease::acquire(&self.lock_dir, &live.conversation_id) {
+                Ok(l) => live.lease = Some(l),
+                Err(e) => {
+                    let error = e.to_string();
+                    self.emit(Event::SendFailed { gen, error });
+                    return;
+                }
+            }
         }
         let cmd = json!({
             "type": "input",
@@ -436,6 +464,9 @@ impl Worker {
         let Some(live) = self.live.as_mut() else { return };
         if live.turn.take().is_none() {
             return; // duplicate terminal signal
+        }
+        if live.recovery.is_none() {
+            live.lease = None; // release after the turn's final cleanup
         }
         let gen = live.gen;
         self.emit(Event::TurnDone { gen, success, stop_reason, detail });
@@ -485,6 +516,17 @@ impl Worker {
                     // Parked turn from an earlier session: recover once.
                     if status == "WAITING_ON_APPROVAL" && !live.recovering {
                         live.recovering = true;
+                        // Never drive approvals while another copy owns the send.
+                        if live.lease.is_none() {
+                            match crate::lease::acquire(&self.lock_dir, &live.conversation_id) {
+                                Ok(l) => live.lease = Some(l),
+                                Err(e) => {
+                                    let text = format!("thread parked on approval; not recovering: {e}");
+                                    self.emit(Event::Notice(text));
+                                    return;
+                                }
+                            }
+                        }
                         let rid = live.conn.next_request_id("sync");
                         let cmd = json!({
                             "type": "sync",
@@ -500,6 +542,7 @@ impl Worker {
                             }
                             Err(e) => {
                                 live.recovering = false; // a later park may retry
+                                live.lease = None;
                                 self.emit(Event::Notice(format!("approval recovery failed: {e}")));
                             }
                         }
@@ -521,6 +564,9 @@ impl Worker {
                 return; // not our recovery request
             }
             live.recovery = None;
+            if live.turn.is_none() {
+                live.lease = None;
+            }
             if m.get("success").and_then(Value::as_bool) != Some(true) {
                 live.recovering = false;
                 let text = error_text(&m, "approval recovery");
@@ -634,6 +680,96 @@ impl Worker {
             return Err("conversation_update did not report archived".into());
         }
         Ok(conversation_id)
+    }
+}
+
+pub const HISTORY_CAP: u64 = 1000;
+
+/// Web parity (`historyLimit`): one larger page per Load Older, 100 more
+/// each time, never past the cap.
+pub fn next_history_limit(current: u64) -> u64 {
+    (current.max(HISTORY_LIMIT) + HISTORY_LIMIT).min(HISTORY_CAP)
+}
+
+/// Title for rename: injected tags stripped, whitespace collapsed, 1–80 chars.
+pub fn clean_summary(raw: &str) -> Option<String> {
+    let t = crate::transcript::strip_injected(raw).split_whitespace().collect::<Vec<_>>().join(" ");
+    let t: String = t.chars().take(80).collect();
+    (!t.is_empty()).then_some(t)
+}
+
+impl Worker {
+    /// `conversation_update` with `body:{summary}` for a registry member.
+    fn rename(&mut self, conversation_id: String, summary: String) -> Result<(String, String), String> {
+        if !self.registry.members().contains(&conversation_id) {
+            return Err("conversation is not in the porch registry".into());
+        }
+        let summary = clean_summary(&summary).ok_or("a title is required")?;
+        let mut conn = self.connect("rename")?;
+        let r = conn.request(
+            "conversation_update",
+            json!({"conversation_id": conversation_id, "body": {"summary": summary}}),
+            "conversation_update_response",
+            &mut |_m| None,
+        );
+        conn.close();
+        let r = r?;
+        let conv = ensure(&r, "conversation", "conversation_update")?;
+        if conv.get("agent_id").and_then(Value::as_str) != Some(self.cfg.agent_id.as_str()) {
+            return Err("conversation_update answered for a different agent".into());
+        }
+        let title = conv.get("summary").and_then(Value::as_str).map(str::to_string).unwrap_or(summary);
+        Ok((conversation_id, title))
+    }
+
+    /// Load Older on the live session socket (it already owns this thread;
+    /// works mid-turn). Stream frames that arrive meanwhile are dispatched
+    /// after the page, approvals are answered at once. The app rebases the
+    /// page, fenced by generation and conversation.
+    fn load_older(&mut self, gen: u64, limit: u64) {
+        let limit = limit.clamp(HISTORY_LIMIT, HISTORY_CAP);
+        let mut buffered: Vec<Value> = Vec::new();
+        let mut handled: Vec<Handled> = Vec::new();
+        let (conversation_id, result) = {
+            let Worker { live, approvals, permission_mode, .. } = self;
+            let Some(live) = live.as_mut().filter(|l| l.gen == gen) else {
+                return; // stale: the thread changed
+            };
+            let scope = (live.agent_id.clone(), live.conversation_id.clone());
+            let mode = permission_mode.clone();
+            let mut sink = |m: Value| -> Option<Value> {
+                if let Some(h) = approvals.handle(&m, (&scope.0, &scope.1), mode.as_deref()) {
+                    let reply = h.response.clone();
+                    handled.push(h);
+                    return Some(reply);
+                }
+                buffered.push(m);
+                None
+            };
+            let r = live.conn.request(
+                "conversation_messages_list",
+                json!({"conversation_id": scope.1, "query": {"order": "desc", "limit": limit}}),
+                "conversation_messages_list_response",
+                &mut sink,
+            );
+            let result = r.and_then(|page| {
+                if page.get("success").and_then(Value::as_bool) != Some(true) {
+                    return Err(error_text(&page, "conversation_messages_list"));
+                }
+                let messages = page.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+                let has_more = page.get("has_more").or_else(|| page.get("hasMore")).and_then(Value::as_bool).unwrap_or(false);
+                Ok((messages, has_more))
+            });
+            (scope.1, result)
+        };
+        for h in &handled {
+            self.approval_notice(h);
+        }
+        // A dead socket surfaces on the next pump as Disconnected.
+        self.emit(Event::History { gen, conversation_id, limit, result });
+        for m in buffered {
+            self.dispatch(m);
+        }
     }
 }
 
@@ -756,5 +892,12 @@ mod tests {
         let a = l.aggregate();
         assert!((a.api_cost_usd.unwrap() - 0.015).abs() < 1e-9);
         assert_eq!((a.cached_input_tokens, a.cache_write_tokens), (Some(900), Some(40)));
+    }
+
+    #[test]
+    fn rename_title_cleaning() {
+        assert_eq!(clean_summary("  Porch \n  spike  ").as_deref(), Some("Porch spike"));
+        assert_eq!(clean_summary("<system-reminder>x</system-reminder>   "), None);
+        assert_eq!(clean_summary(&"a".repeat(100)).unwrap().len(), 80);
     }
 }

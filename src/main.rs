@@ -4,6 +4,7 @@
 mod app;
 mod approval;
 mod config;
+mod lease;
 mod state;
 mod transcript;
 mod transport;
@@ -36,6 +37,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--probe") {
         std::process::exit(probe(&cfg));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--lease-probe") {
+        // Cross-instance lease check: exit 0 if free (taken and released), 3 if held.
+        let id = args.get(i + 1).cloned().unwrap_or_default();
+        match lease::acquire(&lease::lock_dir(&cfg.state_file), &id) {
+            Ok(_) => {
+                println!("lease {id}: free");
+                std::process::exit(0)
+            }
+            Err(e) => {
+                println!("lease {id}: {e}");
+                std::process::exit(if e == lease::LeaseError::Held { 3 } else { 1 })
+            }
+        }
     }
     if args.iter().any(|a| a == "--spike-turn") {
         let message = args.iter().position(|a| a == "--message").and_then(|i| args.get(i + 1)).cloned();
@@ -171,6 +186,17 @@ fn probe(cfg: &config::Config) -> i32 {
             r.get("has_more").unwrap_or(&Value::Null),
             r.get("next_before").is_some_and(|v| !v.is_null())
         );
+        // Load Older parity: does the server honor larger single pages?
+        for limit in [200u64, worker::HISTORY_CAP] {
+            let r = c.request(
+                "conversation_messages_list",
+                json!({"conversation_id": pin, "query": {"order": "desc", "limit": limit}}),
+                "conversation_messages_list_response",
+                &mut sink,
+            )?;
+            let n = r.get("messages").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+            println!("  page limit={limit}: messages={n} has_more={}", r.get("has_more").unwrap_or(&Value::Null));
+        }
         c.close();
         Ok(())
     };
@@ -342,6 +368,34 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
                 }
             });
         }
+
+        // 4b. Load Older over the live socket (a fresh thread has no more).
+        app.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char('o'), crossterm::event::KeyModifiers::CONTROL));
+        let _ = cmd_tx.send(Cmd::LoadOlder { gen: 1, limit: worker::next_history_limit(worker::HISTORY_LIMIT) });
+        pump!(30, |e| {
+            let done = matches!(&e, Event::History { .. });
+            if let Event::History { limit, result, .. } = &e {
+                log.push(format!("{} load older: limit={limit} {}", stamp(&t0), match result { Ok((m, more)) => format!("ok messages={} has_more={more}", m.len()), Err(e) => format!("error {e}") }));
+            }
+            app.on_event(e);
+            done
+        });
+        log.push(format!("{} rows after load-older rebase: {}", stamp(&t0), app.rows().len()));
+
+        // 4c. Rename (conversation_update summary).
+        let _ = cmd_tx.send(Cmd::Rename { conversation_id: id.clone(), summary: "porch-chat spike (renamed)".into() });
+        pump!(30, |e| {
+            match e {
+                Event::Renamed(r) => {
+                    log.push(format!("{} rename: {r:?}", stamp(&t0)));
+                    true
+                }
+                other => {
+                    app.on_event(other);
+                    false
+                }
+            }
+        });
 
         // 5. Archive and confirm it leaves the filtered catalog.
         let _ = cmd_tx.send(Cmd::Archive { conversation_id: id.clone() });
