@@ -299,6 +299,16 @@ impl Accumulator {
         self.write_text(Kind::User, text, None, Some(otid), false);
     }
 
+    /// Take back an optimistic user row whose message was never sent.
+    pub fn remove_user(&mut self, otid: &str) {
+        let alias = format!("{}:otid:{otid}", Kind::User.tag());
+        if let Some(key) = self.alias_otid.remove(&alias) {
+            self.rows.remove(&key);
+            self.meta.remove(&key);
+            self.order.retain(|k| *k != key);
+        }
+    }
+
     fn merge_tool_call(&mut self, id: &str, name: Option<&str>, input: Option<&Value>, raw: Option<&str>, whole: bool) -> String {
         let key = format!("tool_call:id:{id}");
         let (p_name, p_input, p_raw, p_done, p_result) = match self.rows.get(&key) {

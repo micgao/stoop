@@ -14,7 +14,7 @@ use std::io;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crossterm::event::{self, Event as TermEvent, KeyEventKind};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
 fn main() {
@@ -57,7 +57,7 @@ fn main() {
         std::process::exit(spike_turn(&cfg, message));
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("porch-chat [--probe]\n  Tab threads/composer · Enter send/open · Alt-Enter newline · PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit");
+        println!("porch-chat [--probe]\n  Tab threads/composer · Enter send/open · Alt-Enter/Ctrl-J newline · Esc stop reply · PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit");
         return;
     }
 
@@ -67,9 +67,10 @@ fn main() {
     // SDK permissionMode, normalized the SDK way. Unset: no mode is sent on
     // runtime_start (it persists per conversation server-side) and the
     // approval gate is "standard", so can_use_tool requests are denied.
-    let permission_mode = std::env::var("PORCH_CHAT_PERMISSION_MODE")
-        .ok()
-        .and_then(|m| approval::normalize_mode(Some(m.trim())))
+    let permission_mode = cfg
+        .permission_mode
+        .as_deref()
+        .and_then(|m| approval::normalize_mode(Some(m)))
         .map(str::to_string);
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -83,7 +84,7 @@ fn main() {
         default_hook(info);
     }));
 
-    if let Err(e) = enable_raw_mode().and_then(|_| execute!(io::stdout(), EnterAlternateScreen)) {
+    if let Err(e) = enable_raw_mode().and_then(|_| execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)) {
         eprintln!("porch-chat: terminal setup failed: {e}");
         std::process::exit(1);
     }
@@ -99,23 +100,46 @@ fn main() {
     let mut app = app::App::new(cmd_tx.clone(), registry, local, cfg.state_file.clone());
     app.start();
     let result: io::Result<()> = (|| {
+        let mut dirty = true;
         while !app.quit {
-            while let Ok(e) = ev_rx.try_recv() {
-                app.on_event(e);
+            loop {
+                match ev_rx.try_recv() {
+                    Ok(e) => {
+                        app.on_event(e);
+                        dirty = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    // Only a worker panic drops the sender while we run.
+                    Err(mpsc::TryRecvError::Disconnected) => return Err(io::Error::other("the connection worker stopped unexpectedly")),
+                }
             }
-            terminal.draw(|f| app.draw(f))?;
-            if event::poll(Duration::from_millis(50))? {
+            if dirty {
+                terminal.draw(|f| app.draw(f))?;
+                dirty = false;
+            }
+            // Drain queued input before the next draw; the first wait is the
+            // tick that picks up worker events.
+            let mut wait = Duration::from_millis(50);
+            while !app.quit && event::poll(wait)? {
                 match event::read()? {
                     TermEvent::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
+                    TermEvent::Paste(s) => app.on_paste(&s),
                     _ => {}
                 }
+                dirty = true;
+                wait = Duration::ZERO;
             }
         }
         Ok(())
     })();
     let _ = cmd_tx.send(worker::Cmd::Quit);
     restore_terminal();
-    let _ = handle.join();
+    // Let the worker close its socket, but never hang the shell on a stuck
+    // request: process exit closes it (and releases the lease) anyway.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     if let Err(e) = result {
         eprintln!("porch-chat: {e}");
         std::process::exit(1);

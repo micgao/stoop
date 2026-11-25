@@ -92,23 +92,41 @@ pub fn parse_iso_utc_ms(s: &str) -> Option<i64> {
 
 impl LocalState {
     pub fn load(path: &Path) -> LocalState {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<LocalState>(&t).ok())
-            .map(|mut s| {
+        let Ok(text) = fs::read_to_string(path) else { return LocalState::default() };
+        match serde_json::from_str::<LocalState>(&text) {
+            Ok(mut s) => {
                 s.last_conversation_id = s.last_conversation_id.filter(|i| is_id(i));
+                s.created_conversation_ids.retain(|i| is_id(i));
                 s
-            })
-            .unwrap_or_default()
+            }
+            Err(_) => {
+                // It lists the threads this client created and the next save
+                // would replace it: set it aside instead of losing it.
+                let _ = fs::rename(path, path.with_extension(format!("corrupt-{}", now_ms())));
+                LocalState::default()
+            }
+        }
     }
 
-    /// Atomic: write a sibling temp file, then rename over.
+    /// Atomic (and serialized across instances): write a sibling temp file, then rename over.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
+        // Another porch-chat may have registered threads since we loaded:
+        // created ids only ever accumulate, so keep the union.
+        let lock_dir = crate::lease::lock_dir(path);
+        fs::create_dir_all(&lock_dir)?;
+        let lock = fs::File::create(lock_dir.join("state.lock"))?;
+        lock.lock()?;
+        let mut merged = self.clone();
+        for id in LocalState::load(path).created_conversation_ids {
+            if !merged.created_conversation_ids.contains(&id) {
+                merged.created_conversation_ids.push(id);
+            }
+        }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(self)?))?;
+        fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&merged)?))?;
         fs::rename(&tmp, path)
     }
 }
@@ -141,6 +159,32 @@ mod tests {
         let p = dir.join("state.json");
         LocalState { last_conversation_id: Some("local-conv-1".into()), ..Default::default() }.save(&p).unwrap();
         assert_eq!(LocalState::load(&p).last_conversation_id.as_deref(), Some("local-conv-1"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_instances_do_not_lose_each_others_threads() {
+        let dir = std::env::temp_dir().join(format!("porch-chat-merge-{}", std::process::id()));
+        let p = dir.join("state.json");
+        let mut a = LocalState::load(&p);
+        let mut b = LocalState::load(&p);
+        a.created_conversation_ids.push("conv-a".into());
+        a.save(&p).unwrap();
+        b.last_conversation_id = Some("pin".into());
+        b.save(&p).unwrap();
+        assert_eq!(LocalState::load(&p).created_conversation_ids, vec!["conv-a".to_string()]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_state_is_set_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("porch-chat-corrupt-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("state.json");
+        fs::write(&p, "{\"created_conversation_ids\":[\"conv-a\"").unwrap();
+        LocalState::load(&p).save(&p).unwrap();
+        let kept = fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt-"));
+        assert!(kept);
         let _ = fs::remove_dir_all(dir);
     }
 

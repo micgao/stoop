@@ -16,7 +16,7 @@ Settings come from `~/.config/puck-chat/env` (`PUCK_APP_URL`,
 Optional: `PORCH_CHAT_PERMISSION_MODE` (unset = no mode sent; tool-approval
 requests that reach the client are denied).
 
-Keys: `Enter` send · `Alt-Enter` newline · `Tab` threads/composer ·
+Keys: `Enter` send · `Alt-Enter`/`Ctrl-J` newline · `Esc` stop the reply · `Tab` threads/composer ·
 `Ctrl-N` new thread (first message creates it) · `Ctrl-O` load older ·
 sidebar `r` rename, `a` archive · `PgUp`/`PgDn` scroll · `Ctrl-R` reconnect ·
 `Ctrl-C` quit.

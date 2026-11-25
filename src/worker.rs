@@ -28,6 +28,8 @@ pub enum Cmd {
     ResolveCreate { intent: PendingCreate },
     /// Load Older: re-fetch one larger newest-first page (`limit`).
     LoadOlder { gen: u64, limit: u64 },
+    /// Stop the running turn (`abort_message`, SDK `AppServerClient.abort`).
+    Interrupt { gen: u64 },
     /// Drop the live session (new-thread mode).
     Close,
     Quit,
@@ -80,6 +82,7 @@ pub enum Event {
 struct Turn {
     evidence: bool,
     requires_approval_stop: bool,
+    abort_requested: bool,
 }
 
 /// Per-turn usage ledger. One entry per `usage_statistics` step, deduped by
@@ -224,6 +227,7 @@ impl Worker {
                 }
                 Some(Cmd::Open { conversation_id, gen }) => self.open(conversation_id, gen),
                 Some(Cmd::Send { gen, text, otid }) => self.send(gen, text, otid),
+                Some(Cmd::Interrupt { gen }) => self.interrupt(gen),
                 Some(Cmd::Create { summary }) => {
                     let r = self.create(summary);
                     self.emit(Event::Created(r));
@@ -314,8 +318,16 @@ impl Worker {
     /// retrieve for agent_id, runtime_start, then list messages on the same
     /// session socket.
     fn open(&mut self, conversation_id: String, gen: u64) {
-        if let Some(old) = self.live.take() {
-            old.conn.close();
+        // Make before break: the server cancels a running turn when its last
+        // subscribed connection closes, and fails it over to another
+        // subscriber otherwise (letta-code cleanupListenerConnection). So a
+        // reconnect to the same thread keeps the old socket until the new one
+        // has subscribed (runtime_start).
+        let mut old = self.live.take();
+        if old.as_ref().is_some_and(|o| o.conversation_id != conversation_id) {
+            if let Some(o) = old.take() {
+                o.conn.close();
+            }
         }
         self.emit(Event::Opening { gen });
         if !self.registry.members().contains(&conversation_id) {
@@ -386,6 +398,15 @@ impl Worker {
         for h in &handled {
             self.approval_notice(h);
         }
+        // A turn still running keeps this copy's send lease across the swap;
+        // it is released when the server reports the thread idle.
+        let mut lease = None;
+        if let Some(mut o) = old.take() {
+            if result.is_ok() && o.turn.is_some() {
+                lease = o.lease.take();
+            }
+            o.conn.close();
+        }
         match result {
             Err(error) => self.emit(Event::OpenFailed { gen, error }),
             Ok((conn, rs, page)) => {
@@ -407,7 +428,7 @@ impl Worker {
                     usage: None,
                     recovery: None,
                     recovering: false,
-                    lease: None,
+                    lease,
                 });
                 self.emit(Event::Opened { gen, conversation_id, model, context_window, messages, has_more });
                 for m in buffered {
@@ -451,11 +472,34 @@ impl Worker {
         });
         match live.conn.send(&cmd) {
             Ok(()) => {
-                live.turn = Some(Turn { evidence: false, requires_approval_stop: false });
+                live.turn = Some(Turn { evidence: false, requires_approval_stop: false, abort_requested: false });
                 live.usage = Some(TurnUsage::default());
                 live.recovering = false;
             }
-            Err(error) => self.emit(Event::SendFailed { gen, error }),
+            Err(error) => {
+                // Drop the socket without flushing: a half-written frame must
+                // not complete later, after the draft went back to the user.
+                self.live = None;
+                self.emit(Event::SendFailed { gen, error: error.clone() });
+                self.emit(Event::Disconnected { gen, error });
+            }
+        }
+    }
+
+    fn interrupt(&mut self, gen: u64) {
+        let Some(live) = self.live.as_mut().filter(|l| l.gen == gen) else { return };
+        let cmd = json!({
+            "type": "abort_message",
+            "request_id": live.conn.next_request_id("abort"),
+            "runtime": {"agent_id": live.agent_id, "conversation_id": live.conversation_id},
+        });
+        match live.conn.send(&cmd) {
+            Ok(()) => {
+                if let Some(t) = live.turn.as_mut() {
+                    t.abort_requested = true;
+                }
+            }
+            Err(e) => self.emit(Event::Notice(format!("could not stop the reply: {e}"))),
         }
     }
 
@@ -527,6 +571,9 @@ impl Worker {
             let live = self.live.as_mut().unwrap();
             match &live.turn {
                 None => {
+                    if status == "WAITING_ON_INPUT" && live.recovery.is_none() {
+                        live.lease = None; // a carried-over turn is over
+                    }
                     // Parked turn from an earlier session: recover once.
                     if status == "WAITING_ON_APPROVAL" && !live.recovering {
                         live.recovering = true;
@@ -565,9 +612,24 @@ impl Worker {
                 Some(turn) => {
                     // WAITING_ON_APPROVAL: keep waiting for the approval path.
                     if status == "WAITING_ON_INPUT" && turn.evidence {
-                        self.complete(true, None, None);
+                        // SDK handleLoopStatusMessage.
+                        if turn.abort_requested {
+                            self.complete(false, Some("interrupted".into()), None);
+                        } else {
+                            self.complete(true, None, None);
+                        }
                     }
                 }
+            }
+            return;
+        }
+
+        if ty == "abort_message_response" {
+            if m.get("success").and_then(Value::as_bool) != Some(true) {
+                let text = error_text(&m, "stop");
+                self.emit(Event::Notice(text));
+            } else if m.get("aborted").and_then(Value::as_bool) == Some(false) {
+                self.emit(Event::Notice("nothing was running to stop".into()));
             }
             return;
         }
@@ -1007,5 +1069,133 @@ mod tests {
         // Two candidates in the window: refuse.
         let twin = conv("local-conv-10", "hello puck", "2026-11-22T18:18:48.000Z");
         assert!(resolve_intent(&[ours, twin], "a", &[], &intent, now).is_err());
+    }
+}
+
+/// Live checks against the real App Server, each in its own throwaway thread
+/// which is archived afterwards. Run explicitly:
+/// `PORCH_CHAT_STATE=/tmp/x/state.json cargo test live_ -- --ignored --nocapture --test-threads=1`
+#[cfg(test)]
+mod live {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    struct Rig {
+        tx: Sender<Cmd>,
+        rx: Receiver<Event>,
+        id: String,
+        t0: Instant,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Rig {
+        fn new(title: &str) -> Rig {
+            let cfg = Config::load().unwrap();
+            assert!(std::env::var_os("PORCH_CHAT_STATE").is_some(), "set PORCH_CHAT_STATE to a scratch file");
+            let (tx, crx) = mpsc::channel();
+            let (etx, rx) = mpsc::channel();
+            let mut w = Worker::new(cfg, Registry::default(), None, crx, etx);
+            w.trace = true;
+            let handle = Some(std::thread::spawn(move || w.run()));
+            tx.send(Cmd::Create { summary: title.into() }).unwrap();
+            let mut r = Rig { tx, rx, id: String::new(), t0: Instant::now(), handle };
+            let mut id = None;
+            r.until(60, |e| {
+                if let Event::Created(Ok(i)) = e { id = Some(i.clone()); }
+                id.is_some()
+            });
+            r.id = id.expect("created");
+            r
+        }
+        fn open(&mut self, gen: u64) {
+            self.tx.send(Cmd::Open { conversation_id: self.id.clone(), gen }).unwrap();
+            assert!(self.until(60, |e| matches!(e, Event::Opened { .. })));
+        }
+        fn send(&mut self, gen: u64, text: &str) {
+            self.tx.send(Cmd::Send { gen, text: text.into(), otid: crate::app::new_otid() }).unwrap();
+        }
+        fn until(&mut self, secs: u64, mut f: impl FnMut(&Event) -> bool) -> bool {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < end {
+                if let Ok(e) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                    let show = match &e {
+                        Event::Trace(t) if t.contains("loop_status") || t.contains("stop_reason") || t.contains("abort") || t.contains("turn_finished") => Some(t.clone()),
+                        Event::TurnDone { .. } | Event::Notice(_) | Event::Disconnected { .. } | Event::SendFailed { .. } => Some(format!("{e:?}")),
+                        _ => None,
+                    };
+                    if let Some(s) = show {
+                        println!("{:>6.2}s {}", self.t0.elapsed().as_secs_f64(), s.chars().take(160).collect::<String>());
+                    }
+                    if f(&e) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = self.tx.send(Cmd::Archive { conversation_id: self.id.clone() });
+            let ok = self.until(30, |e| matches!(e, Event::Archived(_)));
+            println!("archived {} = {ok}", self.id);
+            let _ = self.tx.send(Cmd::Quit);
+            if let Some(h) = self.handle.take() { let _ = h.join(); }
+        }
+    }
+
+    const LONG: &str = "porch-chat audit check, throwaway thread. Without using any tools, write the numbers from 1 to 400 in order, separated by spaces, then the word DONE-AUDIT. Nothing else.";
+
+    #[test]
+    #[ignore = "live App Server"]
+    fn live_reconnect_mid_stream_keeps_the_turn() {
+        let mut r = Rig::new("porch-chat audit: reconnect");
+        r.open(1);
+        r.send(1, LONG);
+        let mut n = 0;
+        assert!(r.until(120, |e| { if matches!(e, Event::Delta { msg: SdkMsg::Text { kind: crate::transcript::Kind::Assistant, .. }, .. }) { n += 1 } n > 20 }), "never streamed");
+        println!("-- {:.2}s reconnecting mid-stream (Ctrl-R path)", r.t0.elapsed().as_secs_f64());
+        r.open(2);
+        let mut first = None;
+        assert!(r.until(30, |e| { if let Event::LoopStatus { status, .. } = e { first = Some(status.clone()) } first.is_some() }));
+        println!("-- {:.2}s first status after reopen: {first:?}", r.t0.elapsed().as_secs_f64());
+        if first.as_deref() != Some("WAITING_ON_INPUT") {
+            assert!(r.until(180, |e| matches!(e, Event::LoopStatus { status, .. } if status == "WAITING_ON_INPUT")), "turn never ended");
+        }
+        r.tx.send(Cmd::LoadOlder { gen: 2, limit: 100 }).unwrap();
+        let mut text = String::new();
+        r.until(30, |e| {
+            if let Event::History { result: Ok((m, _)), .. } = e { text = serde_json::to_string(m).unwrap(); true } else { false }
+        });
+        let msgs: Vec<Value> = serde_json::from_str(&text).unwrap();
+        for m in &msgs {
+            let c = m.get("content").or_else(|| m.get("reasoning")).and_then(crate::transcript::text_from_content).unwrap_or_default();
+            let c: Vec<char> = c.chars().collect();
+            let cut = c.len().saturating_sub(120);
+            println!("-- {} {}ch …{:?}", m["message_type"], c.len(), c[cut..].iter().collect::<String>());
+        }
+        assert!(text.contains("399 400"), "reply lost");
+    }
+
+    #[test]
+    #[ignore = "live App Server"]
+    fn live_interrupt_stops_the_turn_and_the_next_send_works() {
+        let mut r = Rig::new("porch-chat audit: interrupt");
+        r.open(1);
+        r.send(1, LONG);
+        let mut n = 0;
+        assert!(r.until(120, |e| { if matches!(e, Event::Delta { msg: SdkMsg::Text { .. }, .. }) { n += 1 } n > 20 }), "never streamed");
+        println!("-- interrupt");
+        r.tx.send(Cmd::Interrupt { gen: 1 }).unwrap();
+        let mut done = None;
+        assert!(r.until(60, |e| { if let Event::TurnDone { success, stop_reason, .. } = e { done = Some((*success, stop_reason.clone())) } done.is_some() }), "interrupt did not settle the turn");
+        println!("-- done {done:?}");
+        assert_eq!(done.map(|d| d.0), Some(false));
+        assert!(r.until(20, |e| matches!(e, Event::LoopStatus { status, .. } if status == "WAITING_ON_INPUT")) || true);
+        r.send(1, "porch-chat audit check: reply with one word, no tools.");
+        let mut ok = false;
+        assert!(r.until(120, |e| { if let Event::TurnDone { success, .. } = e { ok = *success; true } else { false } }));
+        assert!(ok, "send after interrupt failed");
     }
 }

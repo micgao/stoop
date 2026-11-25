@@ -56,6 +56,23 @@ pub struct App {
     acc: Accumulator,
     attempt_mark: usize,
     composer: String,
+    /// Byte offset of the caret in `composer`.
+    cursor: usize,
+    /// Explicit new-thread mode (Ctrl-N, or no pin configured). `current ==
+    /// None` alone also means "the catalog has not answered yet".
+    new_thread_mode: bool,
+    /// A turn this client did not start (or lost track of on a reconnect) is
+    /// running in the open thread, per the server's loop status.
+    attached: bool,
+    /// The attached turn is one we sent before a reconnect. Our connection is
+    /// what keeps it alive on the server: leaving the thread would stop it.
+    reattached: bool,
+    /// First Ctrl-C with a draft or a running reply asks for a second one.
+    quit_armed: bool,
+    /// The message just handed to the worker, until it is known to be on the wire.
+    in_flight: Option<(String, String)>,
+    /// Transcript height at the last draw; `None` = do not anchor.
+    last_total: Option<usize>,
     turn_running: bool,
     can_send: bool,
     has_more: bool,
@@ -100,6 +117,13 @@ impl App {
             acc: Accumulator::default(),
             attempt_mark: 0,
             composer: String::new(),
+            cursor: 0,
+            new_thread_mode: false,
+            attached: false,
+            reattached: false,
+            quit_armed: false,
+            in_flight: None,
+            last_total: None,
             turn_running: false,
             can_send: false,
             has_more: false,
@@ -131,7 +155,7 @@ impl App {
         self.initial_open_done = true;
     }
     pub fn submit(&mut self, text: &str) {
-        self.composer = text.to_string();
+        self.set_composer(text.to_string());
         self.send();
     }
     pub fn replying(&self) -> bool {
@@ -162,8 +186,21 @@ impl App {
         self.state.created_conversation_ids.iter().any(|c| c == id) && self.state.pending_create.is_none()
     }
 
+    fn set_composer(&mut self, s: String) {
+        self.cursor = s.len();
+        self.composer = s;
+    }
+
+    /// Clear the composer only if it still holds what was sent; text typed
+    /// while a thread was being created is not thrown away.
+    fn clear_sent(&mut self, sent: &str) {
+        if self.composer.trim() == sent {
+            self.set_composer(String::new());
+        }
+    }
+
     fn open(&mut self, id: String) {
-        if self.turn_running {
+        if self.turn_running || (self.reattached && self.current.as_deref() != Some(id.as_str())) {
             self.note("a reply is in progress; switch threads when it finishes", true);
             return;
         }
@@ -173,6 +210,8 @@ impl App {
             self.turn_usage = None;
         }
         self.current = Some(id.clone());
+        self.new_thread_mode = false;
+        self.attached = false;
         // The accumulator is reset when the page arrives (Opened), so a failed
         // reopen keeps the visible transcript.
         self.can_send = false;
@@ -227,6 +266,7 @@ impl App {
                 self.loading_history = false;
                 self.acc.reset();
                 self.scroll_back = 0;
+                self.last_total = None;
                 self.acc.rebase(&messages, true);
                 self.can_send = true;
                 self.state.last_conversation_id = Some(conversation_id);
@@ -238,7 +278,6 @@ impl App {
                 self.sync_selection();
                 if let Some((text, otid)) = self.first_send.take() {
                     // The new thread is created, registered and open: send now.
-                    self.composer.clear();
                     self.send_existing(text, otid);
                 }
             }
@@ -288,6 +327,7 @@ impl App {
             }
             Event::OpenFailed { gen, error } if gen == self.gen => {
                 self.first_send = None;
+                self.reattached = false; // both sockets are gone
                 self.conn = Conn::Offline;
                 self.can_send = false;
                 self.note(format!("open failed: {error} — Ctrl-R to retry (draft kept)"), true);
@@ -302,12 +342,32 @@ impl App {
                 _ => self.acc.apply(&msg),
             },
             Event::Usage { gen, usage } if gen == self.gen => self.turn_usage = Some(usage),
-            Event::LoopStatus { gen, status } if gen == self.gen => self.loop_status = Some(status),
+            Event::LoopStatus { gen, status } if gen == self.gen => {
+                // A parked approval is the worker's recovery path, not a
+                // running reply: it does not block sending.
+                let busy = !matches!(status.as_str(), "WAITING_ON_INPUT" | "WAITING_ON_APPROVAL");
+                if !self.turn_running {
+                    if self.attached && status == "WAITING_ON_INPUT" && self.can_send && !self.loading_history {
+                        // The turn we only partly saw is over: fold in the record.
+                        self.loading_history = true;
+                        let _ = self.tx.send(Cmd::LoadOlder { gen, limit: self.history_limit });
+                    }
+                    self.attached = busy;
+                    if status == "WAITING_ON_INPUT" {
+                        self.reattached = false;
+                    }
+                }
+                self.loop_status = Some(status);
+            }
+
             Event::TurnDone { gen, success, stop_reason, detail } if gen == self.gen => {
+                self.in_flight = None;
                 self.turn_running = false;
                 self.acc.settle(self.attempt_mark, success);
                 if success {
                     self.notice = None;
+                } else if matches!(stop_reason.as_deref(), Some("interrupted" | "cancelled" | "canceled")) {
+                    self.note("reply stopped", false);
                 } else {
                     let why = detail.or(stop_reason).unwrap_or_else(|| "error".into());
                     self.note(format!("turn failed: {why}"), true);
@@ -317,9 +377,20 @@ impl App {
             }
             Event::SendFailed { gen, error } if gen == self.gen => {
                 self.turn_running = false;
-                self.note(format!("send failed: {error}"), true);
+                // Nothing was accepted: take the optimistic row back and return
+                // the text to the composer (never resent automatically).
+                if let Some((text, otid)) = self.in_flight.take() {
+                    self.acc.remove_user(&otid);
+                    let draft = if self.composer.trim().is_empty() { text } else { format!("{text}\n{}", self.composer) };
+                    self.set_composer(draft);
+                }
+                self.note(format!("send failed: {error} (draft kept)"), true);
             }
             Event::Disconnected { gen, error } if gen == self.gen => {
+                self.in_flight = None; // outcome unknown: history decides
+                self.attached = false;
+                self.reattached = false;
+                self.loading_history = false;
                 self.conn = Conn::Offline;
                 self.can_send = false;
                 self.usage_stale = true;
@@ -339,6 +410,7 @@ impl App {
                         // applied in order on this thread, so a stale page cannot
                         // drop newer live fragments.
                         self.acc.rebase(&messages, true);
+                        self.last_total = None;
                         self.history_limit = limit;
                         self.has_more = has_more;
                         self.notice = None;
@@ -384,7 +456,13 @@ impl App {
             return;
         }
         if self.current.is_none() {
-            self.first_send_create(text);
+            if self.new_thread_mode {
+                self.first_send_create(text);
+            } else {
+                // Still resuming (or the thread list failed): never turn that
+                // into a new thread.
+                self.note("not connected to a thread yet — draft kept; Ctrl-R retries", true);
+            }
             return;
         }
         self.send_existing(text, new_otid());
@@ -392,12 +470,15 @@ impl App {
 
     /// Ctrl-N: no conversation selected; the first send creates one.
     pub fn new_thread(&mut self) {
-        if self.turn_running || self.creating || self.resolving {
+        if self.turn_running || self.reattached || self.creating || self.resolving {
             self.note("wait for the current reply or creation to finish", true);
             return;
         }
         self.gen += 1;
         self.current = None;
+        self.new_thread_mode = true;
+        self.attached = false;
+        self.last_total = None;
         self.acc.reset();
         self.has_more = false;
         self.turn_usage = None;
@@ -478,12 +559,17 @@ impl App {
             self.note("a reply is already in progress", true);
             return;
         }
+        if self.attached {
+            self.note("a reply is already in progress in this thread; send when it finishes (draft kept)", true);
+            return;
+        }
+        self.in_flight = Some((text.clone(), otid.clone()));
         self.acc.add_user(&text, &otid);
         self.attempt_mark = self.acc.len();
         self.turn_running = true;
         self.turn_usage = None;
         self.scroll_back = 0;
-        self.composer.clear();
+        self.clear_sent(&text);
         let _ = self.tx.send(Cmd::Send { gen: self.gen, text, otid });
     }
 
@@ -527,21 +613,130 @@ impl App {
         }
     }
 
+    /// Bracketed paste: text only, never a submit.
+    pub fn on_paste(&mut self, s: &str) {
+        self.quit_armed = false;
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        match &mut self.prompt {
+            Some(Prompt::Rename { buf, .. }) => buf.push_str(&s.replace('\n', " ")),
+            Some(Prompt::Archive { .. }) => {}
+            None => {
+                self.focus = Focus::Composer;
+                self.insert(&s);
+            }
+        }
+    }
+
+    fn insert(&mut self, s: &str) {
+        self.composer.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    fn prev_char(&self) -> usize {
+        self.composer[..self.cursor].char_indices().last().map(|(i, _)| i).unwrap_or(0)
+    }
+
+    fn line_start(&self) -> usize {
+        self.composer[..self.cursor].rfind('\n').map(|i| i + 1).unwrap_or(0)
+    }
+
+    fn line_end(&self) -> usize {
+        self.composer[self.cursor..].find('\n').map(|i| self.cursor + i).unwrap_or(self.composer.len())
+    }
+
+    /// Move to the same column (in characters) of a line starting at `start`.
+    fn to_column(&mut self, start: usize, col: usize) {
+        let line = self.composer[start..].split('\n').next().unwrap_or("");
+        self.cursor = start + line.char_indices().nth(col).map(|(i, _)| i).unwrap_or(line.len());
+    }
+
+    fn delete_to(&mut self, from: usize) {
+        self.composer.replace_range(from..self.cursor, "");
+        self.cursor = from;
+    }
+
+    fn on_composer_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        match (k.code, ctrl) {
+            (KeyCode::Enter, _) if alt => self.insert("\n"),
+            (KeyCode::Char('j'), true) => self.insert("\n"),
+            (KeyCode::Enter, _) => self.send(),
+            (KeyCode::Backspace, _) => self.delete_to(self.prev_char()),
+            (KeyCode::Delete, _) => {
+                if let Some(c) = self.composer[self.cursor..].chars().next() {
+                    self.composer.replace_range(self.cursor..self.cursor + c.len_utf8(), "");
+                }
+            }
+            (KeyCode::Left, _) => self.cursor = self.prev_char(),
+            (KeyCode::Right, _) => {
+                if let Some(c) = self.composer[self.cursor..].chars().next() {
+                    self.cursor += c.len_utf8();
+                }
+            }
+            (KeyCode::Home, _) | (KeyCode::Char('a'), true) => self.cursor = self.line_start(),
+            (KeyCode::End, _) | (KeyCode::Char('e'), true) => self.cursor = self.line_end(),
+            (KeyCode::Up, _) => {
+                let start = self.line_start();
+                if start > 0 {
+                    let col = self.composer[start..self.cursor].chars().count();
+                    let prev = self.composer[..start - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                    self.to_column(prev, col);
+                }
+            }
+            (KeyCode::Down, _) => {
+                let end = self.line_end();
+                if end < self.composer.len() {
+                    let col = self.composer[self.line_start()..self.cursor].chars().count();
+                    self.to_column(end + 1, col);
+                }
+            }
+            (KeyCode::Char('u'), true) => self.delete_to(self.line_start()),
+            (KeyCode::Char('w'), true) => {
+                let head = self.composer[..self.cursor].trim_end();
+                let from = head.rfind(char::is_whitespace).map(|i| i + head[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(0);
+                self.delete_to(from);
+            }
+            (KeyCode::Char(c), false) if !alt => self.insert(c.encode_utf8(&mut [0; 4])),
+            _ => {}
+        }
+    }
+
     pub fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if !(ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q'))) {
+            self.quit_armed = false;
+        }
         if self.prompt.is_some() && !(ctrl && matches!(k.code, KeyCode::Char('c'))) {
             self.on_prompt_key(k);
             return;
         }
         match (k.code, ctrl) {
-            (KeyCode::Char('c') | KeyCode::Char('q'), true) => self.quit = true,
+            (KeyCode::Char('c') | KeyCode::Char('q'), true) => {
+                if self.quit_armed || (self.composer.trim().is_empty() && !self.turn_running && !self.reattached) {
+                    self.quit = true;
+                } else {
+                    self.quit_armed = true;
+                    self.note(if self.turn_running || self.reattached { "a reply is running and quitting stops it — Esc stops, Ctrl-C again quits" } else { "unsent draft — Ctrl-C again quits" }, true);
+                }
+            }
+
             (KeyCode::Char('o'), true) => self.load_older(),
             (KeyCode::Char('n'), true) => self.new_thread(),
             (KeyCode::Char('r'), true) => {
                 let _ = self.tx.send(Cmd::Catalog);
                 if let Some(id) = self.current.clone() {
+                    // Also the way out of a turn whose end never arrived. The
+                    // replayed loop status re-gates sending if it still runs.
+                    self.reattached |= self.turn_running;
+                    self.turn_running = false;
+                    self.in_flight = None;
                     self.open(id);
                 }
+            }
+            (KeyCode::Esc, _) if self.turn_running || self.reattached => {
+                self.note("stopping…", false);
+                let _ = self.tx.send(Cmd::Interrupt { gen: self.gen });
             }
             (KeyCode::Tab, _) | (KeyCode::BackTab, _) => {
                 self.focus = if self.focus == Focus::Sidebar { Focus::Composer } else { Focus::Sidebar };
@@ -582,13 +777,7 @@ impl App {
                 }
                 _ => {}
             },
-            (KeyCode::Enter, _) if k.modifiers.contains(KeyModifiers::ALT) => self.composer.push('\n'),
-            (KeyCode::Enter, _) => self.send(),
-            (KeyCode::Backspace, _) => {
-                self.composer.pop();
-            }
-            (KeyCode::Char(c), false) => self.composer.push(c),
-            _ => {}
+            _ => self.on_composer_key(k),
         }
     }
 
@@ -608,7 +797,8 @@ impl App {
         if side_w > 0 {
             self.draw_sidebar(f, cols[0]);
         }
-        let composer_h = (self.composer.lines().count().max(1) as u16 + 2).min(8);
+        let composer_rows = layout_composer(&self.composer, self.cursor, cols[1].width as usize).0.len() as u16;
+        let composer_h = (composer_rows + 2).min((rows[0].height / 3).max(8));
         let main = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(composer_h)])
@@ -673,10 +863,10 @@ impl App {
                         Some(o) if !o.is_empty() => serde_json::to_string(input).unwrap_or_default(),
                         _ => raw_arguments.clone().unwrap_or_default(),
                     };
-                    let head = format!("{glyph} {tool_name} {}", one_line(&args, width.saturating_sub(tool_name.len() + 4)));
+                    let head = format!("{glyph} {tool_name} {}", one_line(preview(&args), width.saturating_sub(tool_name.len() + 4)));
                     out.push(Line::styled(head, Style::default().fg(color)));
                     if let Some((content, _)) = result {
-                        let first = one_line(&crate::transcript::strip_injected(content), width.saturating_sub(6));
+                        let first = one_line(&crate::transcript::strip_injected(preview(content)), width.saturating_sub(6));
                         if !first.is_empty() {
                             out.push(Line::styled(format!("    → {first}"), Style::default().fg(DIM)));
                         }
@@ -684,7 +874,7 @@ impl App {
                 }
             }
         }
-        if self.turn_running {
+        if self.turn_running || self.attached {
             out.push(Line::styled("  …".to_string(), Style::default().fg(AMBER)));
         }
         out
@@ -693,6 +883,12 @@ impl App {
     fn draw_transcript(&mut self, f: &mut Frame, r: Rect) {
         let lines = self.transcript_lines(r.width as usize);
         let h = r.height as usize;
+        // Reading back: new lines at the bottom do not move the view. (Older
+        // pages are prepended; they reset the anchor and need no correction.)
+        if let (Some(prev), true) = (self.last_total, self.scroll_back > 0) {
+            self.scroll_back += lines.len().saturating_sub(prev);
+        }
+        self.last_total = Some(lines.len());
         let max_back = lines.len().saturating_sub(h);
         self.scroll_back = self.scroll_back.min(max_back);
         let start = lines.len().saturating_sub(h + self.scroll_back);
@@ -703,10 +899,16 @@ impl App {
     fn draw_composer(&self, f: &mut Frame, r: Rect) {
         let border = if self.focus == Focus::Composer { AMBER } else { CHARCOAL3 };
         let title = if self.turn_running {
-            " puck is replying… "
+            " puck is replying… · Esc stops "
+        } else if self.reattached {
+            " puck is replying… · Esc stops "
+        } else if self.attached {
+            " a reply is running in this thread "
         } else if self.creating || self.resolving {
             " creating thread… (draft kept) "
-        } else if self.current.is_none() {
+        } else if self.current.is_none() && self.conn == Conn::Connecting && !self.new_thread_mode {
+            " connecting… "
+        } else if self.new_thread_mode {
             " new thread · Enter creates it and sends · Tab threads "
         } else if self.can_send {
             " message · Enter send · Alt-Enter newline · Tab threads · Ctrl-O older · Ctrl-N new "
@@ -716,12 +918,23 @@ impl App {
         let (text, title, border) = match &self.prompt {
             Some(Prompt::Rename { buf, .. }) => (buf.clone(), " rename thread · Enter save · Esc cancel ".to_string(), AMBER),
             Some(Prompt::Archive { title, .. }) => (format!("Archive \"{title}\"? y = archive, any other key cancels"), " archive thread ".to_string(), RED),
-            None => (self.composer.clone(), title.to_string(), border),
+            None => (String::new(), title.to_string(), border),
         };
+        let inner = r.height.saturating_sub(2) as usize;
+        let (text, caret) = if self.prompt.is_none() {
+            let (lines, (row, col)) = layout_composer(&self.composer, self.cursor, r.width as usize);
+            let top = (row + 1).saturating_sub(inner);
+            let caret = (self.focus == Focus::Composer && inner > 0).then(|| (r.x + (col as u16).min(r.width.saturating_sub(1)), r.y + 1 + (row - top) as u16));
+            (lines.into_iter().skip(top).take(inner).collect::<Vec<_>>().join("\n"), caret)
+        } else {
+            (text, None)
+        };
+        if let Some(pos) = caret {
+            f.set_cursor_position(pos);
+        }
         let p = Paragraph::new(text)
             .block(Block::default().borders(Borders::TOP | Borders::BOTTOM).border_style(Style::default().fg(border)).title(title))
-            .style(Style::default().bg(CHARCOAL2).fg(CREAM))
-            .wrap(ratatui::widgets::Wrap { trim: false });
+            .style(Style::default().bg(CHARCOAL2).fg(CREAM));
         f.render_widget(p, r);
     }
 
@@ -857,24 +1070,79 @@ fn one_line(s: &str, max: usize) -> String {
     out
 }
 
-/// Word wrap by display width, preserving explicit newlines.
+/// Enough of a tool payload for a one-line preview; results can be megabytes
+/// and every frame would otherwise scan all of them.
+fn preview(s: &str) -> &str {
+    let mut end = s.len().min(4096);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Hard-wrap the draft by display width; returns the visual rows and the
+/// caret's (row, column).
+fn layout_composer(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
+    let width = width.max(2);
+    let mut rows = vec![String::new()];
+    let (mut w, mut caret) = (0, (0, 0));
+    for (i, ch) in text.char_indices() {
+        let cw = if ch == '\t' { 4 } else { ch.width().unwrap_or(0) };
+        if ch != '\n' && w + cw > width - 1 {
+            rows.push(String::new());
+            w = 0;
+        }
+        if i == cursor {
+            caret = (rows.len() - 1, w);
+        }
+        match ch {
+            '\n' => {
+                rows.push(String::new());
+                w = 0;
+            }
+            '\t' => {
+                rows.last_mut().unwrap().push_str("    ");
+                w += cw;
+            }
+            _ => {
+                rows.last_mut().unwrap().push(ch);
+                w += cw;
+            }
+        }
+    }
+    if cursor >= text.len() {
+        caret = (rows.len() - 1, w);
+    }
+    (rows, caret)
+}
+
+/// Word wrap by display width, preserving explicit newlines. Tabs become
+/// spaces (the terminal buffer drops them, flattening indented code).
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let text = &text.replace('\t', "    ");
     let width = width.max(8);
     let mut out = Vec::new();
     for para in text.split('\n') {
-        let mut line = String::new();
-        let mut lw = 0;
-        for word in para.split(' ') {
+        // Leading spaces are content (code, nested lists); continuation lines
+        // start at the margin.
+        let body = para.trim_start_matches(' ');
+        let indent = (para.len() - body.len()).min(width / 2);
+        let mut line = " ".repeat(indent);
+        let mut lw = indent;
+        let mut fresh = true; // nothing but indent on this line yet
+        for word in body.split(' ') {
             let ww: usize = word.chars().map(|c| c.width().unwrap_or(0)).sum();
-            if lw > 0 && lw + 1 + ww > width {
+            if !fresh && lw + 1 + ww > width {
                 out.push(std::mem::take(&mut line));
                 lw = 0;
+                fresh = true;
             }
-            if lw > 0 {
+            if !fresh {
                 line.push(' ');
                 lw += 1;
             }
-            if ww > width {
+            fresh = false;
+            if lw + ww > width {
                 for ch in word.chars() {
                     let cw = ch.width().unwrap_or(0);
                     if lw + cw > width {
@@ -1040,5 +1308,194 @@ mod tests {
         assert_eq!(title_from_draft("  \nhello there\nmore"), "hello there");
         assert_eq!(title_from_draft("Porch"), "New conversation");
         assert_eq!(title_from_draft(&"x".repeat(90)).len(), 60);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crossterm::event::{KeyCode as C, KeyEvent as K, KeyModifiers as M};
+    fn mk(tag: &str) -> (App, std::sync::mpsc::Receiver<Cmd>) {
+        let dir = std::env::temp_dir().join(format!("porch-audit-{tag}-{}", std::process::id()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reg = Registry { pin: Some("pin".into()), threads: vec![] };
+        (App::new(tx, reg, LocalState::default(), dir.join("state.json")), rx)
+    }
+    fn key(app: &mut App, c: C, m: M) {
+        app.on_key(K::new(c, m));
+    }
+    fn status(app: &mut App, s: &str) {
+        let gen = app.gen;
+        app.on_event(Event::LoopStatus { gen, status: s.into() });
+    }
+    fn opened(app: &mut App) {
+        app.skip_initial_open();
+        app.open("pin".into());
+        let gen = app.gen;
+        app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: vec![], has_more: false });
+    }
+    #[test]
+    fn enter_before_catalog_must_not_create_a_thread() {
+        let (mut app, rx) = mk("race");
+        app.start();
+        app.submit("hello"); // catalog not back yet
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::Create { .. })), "created a thread instead of using the resumed one");
+    }
+    #[test]
+    fn enter_after_catalog_failure_must_not_create_a_thread() {
+        let (mut app, rx) = mk("fail");
+        app.start();
+        app.on_event(Event::Catalog(Err("App Server unreachable".into())));
+        app.submit("hello");
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::Create { .. })));
+    }
+    #[test]
+    fn send_failure_keeps_draft() {
+        let (mut app, _rx) = mk("sf");
+        opened(&mut app);
+        app.submit("precious");
+        let gen = app.gen;
+        app.on_event(Event::SendFailed { gen, error: "lease held".into() });
+        assert_eq!(app.composer, "precious");
+        assert!(app.rows().is_empty(), "optimistic row for a message that was never sent");
+    }
+    #[test]
+    fn scroll_position_holds_while_streaming() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = mk("scroll");
+        opened(&mut app);
+        let body: String = (0..200).map(|i| format!("line{i}\n")).collect();
+        app.acc.add_user(&body, "o1");
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        app.scroll_back = 50;
+        t.draw(|f| app.draw(f)).unwrap();
+        let top = |t: &Terminal<TestBackend>| (31..60).map(|x| t.backend().buffer()[(x, 0)].symbol().to_string()).collect::<String>();
+        let before = top(&t);
+        app.acc.add_user("new\nmore\nlines", "o2");
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(before, top(&t), "view moved under the reader");
+    }
+    #[test]
+    fn composer_shows_the_line_being_typed() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = mk("comp");
+        opened(&mut app);
+        app.set_composer((0..20).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n"));
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let screen: String = t.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect();
+        assert!(screen.contains("row19"));
+    }
+    #[test]
+    #[ignore = "timing; run with --release --ignored --nocapture"]
+    fn frame_cost() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = mk("perf");
+        opened(&mut app);
+        for i in 0..700 { app.acc.add_user(&"some words that wrap across the pane ".repeat(40), &format!("o{i}")); }
+        for i in 0..300 {
+            app.acc.apply(&SdkMsg::ToolResult { tool_call_id: format!("t{i}"), content: "word ".repeat(6000), is_error: false, run_id: None, seq_id: None });
+        }
+        let mut t = Terminal::new(TestBackend::new(140, 45)).unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 { t.draw(|f| app.draw(f)).unwrap(); }
+        println!("FRAME {:?}", t0.elapsed() / 10);
+    }
+    #[test]
+    fn paste_never_submits() {
+        let (mut app, rx) = mk("paste");
+        opened(&mut app);
+        rx.try_iter().count();
+        app.on_paste("line one\r\nline two\n");
+        assert_eq!(app.composer, "line one\nline two\n");
+        assert!(rx.try_iter().next().is_none());
+    }
+    #[test]
+    fn reconnect_mid_turn_blocks_send_then_reloads() {
+        let (mut app, rx) = mk("attach");
+        opened(&mut app);
+        status(&mut app, "PROCESSING_API_RESPONSE");
+        rx.try_iter().count();
+        app.submit("second message");
+        assert!(rx.try_iter().next().is_none(), "sent into a running turn");
+        assert_eq!(app.composer, "second message");
+        status(&mut app, "WAITING_ON_INPUT");
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::LoadOlder { limit: 100, .. }]));
+        app.submit("second message");
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::Send { .. })));
+    }
+    #[test]
+    fn idle_status_after_our_own_turn_does_not_reload() {
+        let (mut app, rx) = mk("own");
+        opened(&mut app);
+        app.submit("hi");
+        status(&mut app, "PROCESSING_API_RESPONSE");
+        let gen = app.gen;
+        app.on_event(Event::TurnDone { gen, success: true, stop_reason: Some("end_turn".into()), detail: None });
+        rx.try_iter().count();
+        status(&mut app, "WAITING_ON_INPUT");
+        assert!(rx.try_iter().next().is_none());
+    }
+    #[test]
+    fn esc_interrupts_and_ctrl_r_escapes_a_stuck_turn() {
+        let (mut app, rx) = mk("esc");
+        opened(&mut app);
+        app.submit("hi");
+        rx.try_iter().count();
+        key(&mut app, C::Esc, M::NONE);
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::Interrupt { .. })));
+        key(&mut app, C::Char('r'), M::CONTROL);
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::Open { .. })));
+    }
+    #[test]
+    fn ctrl_c_with_a_draft_asks_twice() {
+        let (mut app, _rx) = mk("quit");
+        opened(&mut app);
+        key(&mut app, C::Char('x'), M::NONE);
+        key(&mut app, C::Char('c'), M::CONTROL);
+        assert!(!app.quit);
+        key(&mut app, C::Char('y'), M::NONE); // disarms
+        key(&mut app, C::Char('c'), M::CONTROL);
+        assert!(!app.quit);
+        key(&mut app, C::Char('c'), M::CONTROL);
+        assert!(app.quit);
+    }
+    #[test]
+    fn composer_editing_is_utf8_safe() {
+        let (mut app, _rx) = mk("edit");
+        opened(&mut app);
+        app.on_paste("né\nab");
+        key(&mut app, C::Up, M::NONE);
+        key(&mut app, C::Backspace, M::NONE);
+        assert_eq!(app.composer, "n\nab");
+        key(&mut app, C::Down, M::NONE);
+        key(&mut app, C::Delete, M::NONE);
+        assert_eq!(app.composer, "n\na");
+        key(&mut app, C::Char('w'), M::CONTROL);
+        assert_eq!(app.composer, "n\n");
+        key(&mut app, C::Home, M::NONE);
+        key(&mut app, C::Left, M::NONE);
+        key(&mut app, C::Char('u'), M::CONTROL);
+        assert_eq!(app.composer, "\n");
+    }
+    #[test]
+    fn text_typed_while_creating_survives() {
+        let (mut app, rx) = mk("typed");
+        app.skip_initial_open();
+        app.new_thread();
+        app.submit("first");
+        key(&mut app, C::Char('!'), M::NONE);
+        app.on_event(Event::Created(Ok("conv-9".into())));
+        let gen = app.gen;
+        app.on_event(Event::Opened { gen, conversation_id: "conv-9".into(), model: None, context_window: None, messages: vec![], has_more: false });
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::Send { text, .. } if text == "first")));
+        assert_eq!(app.composer, "first!");
+    }
+    #[test]
+    fn tabs_keep_indentation() {
+        assert_eq!(wrap("\tx", 20), vec!["    x"]);
+        assert_eq!(wrap("  if a:\n      b", 20), vec!["  if a:", "      b"]);
+        assert_eq!(wrap("  aaa bbb", 8), vec!["  aaa", "bbb"]);
+        assert!(wrap("      0123456789", 8).iter().all(|l| l.len() <= 8));
     }
 }

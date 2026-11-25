@@ -21,6 +21,8 @@ pub struct Config {
     pub porch_conversation_id: Option<String>,
     pub registry_file: PathBuf,
     pub state_file: PathBuf,
+    /// `PORCH_CHAT_PERMISSION_MODE`, unvalidated (see approval::normalize_mode).
+    pub permission_mode: Option<String>,
 }
 
 fn home() -> PathBuf {
@@ -122,7 +124,7 @@ impl Config {
         let state_file = get("PORCH_CHAT_STATE")
             .map(PathBuf::from)
             .unwrap_or_else(|| home().join(".local/state/porch-chat/state.json"));
-        Ok(Config { ws_url, token_file, agent_id, porch_conversation_id, registry_file, state_file })
+        Ok(Config { ws_url, token_file, agent_id, porch_conversation_id, registry_file, state_file, permission_mode: get("PORCH_CHAT_PERMISSION_MODE") })
     }
 }
 
