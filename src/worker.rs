@@ -1171,6 +1171,7 @@ mod fake_server {
         dropped_to_zero: AtomicBool,
         aborts: Mutex<Vec<String>>,
         outbox: Mutex<Vec<Value>>,
+        rows: Mutex<Vec<Value>>,
     }
 
     fn serve(tcp: TcpStream, s: Arc<Script>) {
@@ -1200,6 +1201,7 @@ mod fake_server {
                     json!({"type": "runtime_start_response", "request_id": id, "success": true, "runtime": {"agent_id": "agent", "conversation_id": "conv"}})
                 }
                 "conversation_messages_list" => json!({"type": "conversation_messages_list_response", "request_id": id, "success": !s.fail_history.load(SeqCst), "messages": []}),
+                "conversation_list" => json!({"type": "conversation_list_response", "request_id": id, "success": true, "conversations": s.rows.lock().unwrap().clone()}),
                 "abort_message" => {
                     s.aborts.lock().unwrap().push(id.as_str().unwrap().into());
                     continue;
@@ -1333,6 +1335,32 @@ mod fake_server {
         r.w.interrupt(4);
         r.settle();
         assert_eq!(r.s.aborts.lock().unwrap().len(), 1, "stopped a turn that is not ours");
+    }
+
+    #[test]
+    fn resolving_never_adopts_another_instances_thread() {
+        let mut r = Rig::new("adopt");
+        let path = r.w.cfg.state_file.clone();
+        let mine = PendingCreate { id: "mine".into(), title: "t".into(), started_at_ms: 1_795_371_526_000 };
+        *r.s.rows.lock().unwrap() = vec![json!({"id": "conv-x", "agent_id": "agent", "summary": "t", "created_at": "2026-11-22T18:18:47.000Z"})];
+        // Someone else is creating the same title right now: undecidable.
+        let other = PendingCreate::new("t".into());
+        LocalState::add_intent(&path, &other).unwrap();
+        let held = crate::lease::acquire(&r.w.lock_dir, &other.lease_name()).unwrap();
+        assert!(r.w.resolve_create(mine.clone()).is_err());
+        // It registered the thread: not ours.
+        LocalState::default().register(&path, "conv-x", Some(&other.id)).unwrap();
+        drop(held);
+        assert_eq!(r.w.resolve_create(mine), Ok(None));
+    }
+
+    #[test]
+    fn a_thread_whose_turn_outlived_a_reconnect_cannot_be_archived() {
+        let mut r = Rig::new("archive");
+        r.turn(1);
+        r.w.open("conv".into(), 2);
+        r.w.registry = Registry { pin: None, threads: vec!["conv".into()] };
+        assert!(r.w.archive("conv".into()).unwrap_err().contains("in progress"));
     }
 
     #[test]

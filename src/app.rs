@@ -1700,6 +1700,8 @@ mod audit_tests {
         app.new_thread();
         app.submit("for the new thread");
         app.on_event(Event::Created(Ok("conv-9".into())));
+        app.new_thread(); // refused while the draft waits for its thread
+        assert_eq!(app.current.as_deref(), Some("conv-9"));
         app.open("pin".into()); // by whatever path
         let gen = app.gen;
         app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: vec![], has_more: false });
