@@ -2,9 +2,11 @@
 //! `parseToolApprovalRequest`, `registerAppServerControlRequestHandler`,
 //! client-entry.js L10176–10340).
 //!
-//! The gate is the SDK `permissionMode`, normalized the same way. Allow only
-//! when it is `unrestricted` and the tool does not need runtime user input;
-//! deny otherwise (there is no interactive `canUseTool` callback here).
+//! Household policy (DESIGN.md, Automatic tool approval): sessions start
+//! `unrestricted` and delivered approvals are allowed automatically.
+//! `PORCH_CHAT_PERMISSION_MODE` opts in to something stricter; then delivered
+//! approvals are denied. Tools that need runtime user input are always denied
+//! (there is no interactive `canUseTool` callback here).
 //! A frame that names neither a `runtime` nor top-level agent+conversation is
 //! not answered: no scope is ever synthesized.
 
@@ -35,6 +37,18 @@ fn scope(m: &Value) -> Option<(String, String)> {
     let a = src.get("agent_id").and_then(Value::as_str)?;
     let c = src.get("conversation_id").and_then(Value::as_str)?;
     Some((a.to_string(), c.to_string()))
+}
+
+/// The session mode for a `PORCH_CHAT_PERMISSION_MODE` value. Unset is the
+/// household default; a value we do not recognize was meant to restrict, so it
+/// is an error rather than silently unrestricted.
+pub fn session_mode(configured: Option<&str>) -> Result<&'static str, String> {
+    match configured {
+        None => Ok("unrestricted"),
+        Some(m) => normalize_mode(Some(m)).ok_or_else(|| {
+            "PORCH_CHAT_PERMISSION_MODE must be unrestricted, acceptEdits, standard or strict".to_string()
+        }),
+    }
 }
 
 pub fn decide(mode: Option<&str>, tool_name: &str) -> Value {
@@ -127,6 +141,18 @@ mod tests {
         assert!(!a.handle(&req("r5", "AskUserQuestion", rt()), LIVE, Some("unrestricted")).unwrap().allowed);
         let deny = a.handle(&req("r6", "Bash", rt()), LIVE, Some("nonsense")).unwrap();
         assert_eq!(deny.response.pointer("/payload/decision/behavior").unwrap(), "deny");
+    }
+
+    #[test]
+    fn auto_approval_is_the_default_and_the_env_mode_only_tightens() {
+        assert_eq!(session_mode(None), Ok("unrestricted"));
+        for m in ["standard", "default", "strict", "acceptEdits"] {
+            let mode = session_mode(Some(m)).unwrap();
+            assert_eq!(decide(Some(mode), "Bash")["behavior"], "deny", "{m}");
+        }
+        assert_eq!(decide(Some(session_mode(None).unwrap()), "Bash")["behavior"], "allow");
+        assert_eq!(decide(Some(session_mode(None).unwrap()), "AskUserQuestion")["behavior"], "deny");
+        assert!(session_mode(Some("stict")).is_err(), "a typo must not mean unrestricted");
     }
 
     #[test]

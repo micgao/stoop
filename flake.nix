@@ -25,7 +25,18 @@
         # x86_64), no dynamic dependencies. The musl toolchain is nixpkgs
         # pkgsStatic (substituted from the binary cache, not built).
         porch-chat-static = mkPorchChat pkgs.pkgsStatic;
-        default = porch-chat;
+        # What people run. The settings, token and state belong to the puck
+        # account, so anyone else is re-executed as puck (sudo asks as usual) —
+        # the same hop as the house's puck-letta. sudo drops PORCH_CHAT_*.
+        launcher = pkgs.writeShellScriptBin "porch-chat" ''
+          set -euo pipefail
+          if [ "$(id -un)" != puck ]; then
+            cd / 2>/dev/null || true
+            exec sudo -u puck -H -- ${porch-chat}/bin/porch-chat "$@"
+          fi
+          exec ${porch-chat}/bin/porch-chat "$@"
+        '';
+        default = launcher;
       });
 
       # `nix run` builds and launches the TUI. It reads ~/.config/puck-chat/env
@@ -33,7 +44,7 @@
       apps = forAll (pkgs: rec {
         porch-chat = {
           type = "app";
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat}/bin/porch-chat";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.launcher}/bin/porch-chat";
         };
         # `nix run .#install` installs the static build to ~/.local/bin with a
         # rollback copy (porch-chat.bak); `nix run .#install -- --rollback`
@@ -42,6 +53,12 @@
           type = "app";
           program = toString (pkgs.writeShellScript "porch-chat-install" ''
             set -euo pipefail
+            # The break-glass binary lives in puck's ~/.local/bin, whoever installs
+            # it, unless a destination was named.
+            if [ "$(id -un)" != puck ] && [ -z "''${PORCH_CHAT_BIN_DIR:-}" ]; then
+              cd / 2>/dev/null || true
+              exec sudo -u puck -H -- ${pkgs.bash}/bin/bash "$0" "$@"
+            fi
             for a in "$@"; do
               if [ "$a" = "--rollback" ]; then exec ${pkgs.bash}/bin/bash ${./scripts/install.sh} "$@"; fi
             done

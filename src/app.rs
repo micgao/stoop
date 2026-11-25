@@ -1316,7 +1316,7 @@ mod audit_tests {
     use super::*;
     use crossterm::event::{KeyCode as C, KeyEvent as K, KeyModifiers as M};
     fn mk(tag: &str) -> (App, std::sync::mpsc::Receiver<Cmd>) {
-        let dir = std::env::temp_dir().join(format!("porch-audit-{tag}-{}", std::process::id()));
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-state")).join(format!("{tag}-{}", std::process::id()));
         let (tx, rx) = std::sync::mpsc::channel();
         let reg = Registry { pin: Some("pin".into()), threads: vec![] };
         (App::new(tx, reg, LocalState::default(), dir.join("state.json")), rx)

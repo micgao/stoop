@@ -1095,7 +1095,7 @@ mod live {
             assert!(std::env::var_os("PORCH_CHAT_STATE").is_some(), "set PORCH_CHAT_STATE to a scratch file");
             let (tx, crx) = mpsc::channel();
             let (etx, rx) = mpsc::channel();
-            let mut w = Worker::new(cfg, Registry::default(), None, crx, etx);
+            let mut w = Worker::new(cfg, Registry::default(), Some("unrestricted".into()), crx, etx);
             w.trace = true;
             let handle = Some(std::thread::spawn(move || w.run()));
             tx.send(Cmd::Create { summary: title.into() }).unwrap();

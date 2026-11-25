@@ -6,7 +6,8 @@ Codex and was not audited or tested here.
 **Verdict:** the build at de0fa9e was not safe as a daily chair. It could send
 pasted text one line at a time, start a stray thread at launch, lose a draft on a
 failed send, and offered no way to stop a reply. Those are fixed on this branch. Adoption still needs the targeting
-work, cross-review of this branch, and the open items below, O1 and O2 first.
+work and cross-review of this branch. O1 needs one command from Michael; O3 and
+O4 are a server limit.
 
 ## Named checks
 
@@ -15,7 +16,7 @@ work, cross-review of this branch, and the open items below, O1 and O2 first.
 | 1 | `nix run . -- --probe` | Pass, exit 0, on this branch (37 s including build). The installed binary's `--probe` also passes (0.8 s). |
 | 2 | Real message, real streamed reply | Pass. `--spike-turn` with the installed de0fa9e-era binary (multi-step, tools; local-conv-405) and with this branch's static build (local-conv-412). Create, open, send, stream, load older, rename and archive all succeeded. |
 | 3 | Targeting semantics | **Not run.** Codex. |
-| 4 | Full suite | Pass: 52 passed, 0 failed, 3 ignored (2 live, 1 timing). Baseline was 36. Both live tests pass when run explicitly. clippy is not on the `scripts/env.sh` toolchain and was not run. |
+| 4 | Full suite | Pass: 53 passed, 0 failed, 3 ignored (2 live, 1 timing). Baseline was 36. Both live tests pass when run explicitly. clippy is not on the `scripts/env.sh` toolchain and was not run. |
 | 5 | Install and rollback | Pass: install, no-op reinstall, rollback and rollback-undo, checked by hash, **in a scratch `PORCH_CHAT_BIN_DIR`**. `~/.local/bin` was deliberately not changed; it still holds 6f0953e6. |
 
 ## Findings fixed
@@ -40,28 +41,73 @@ observed. "By reading" means no failing run was made on the original code.
 | F13 | Medium | Ctrl-C quit at once, losing a draft, and (see O3) stopping a running reply. | Asks twice in those cases. | Test; pty. |
 | F14 | Low | Text typed while a first-send thread was being created was cleared on send. | Cleared only if unchanged. | By reading; test. |
 | F15 | Low | Worker panic left a live-looking UI that dropped everything. | UI exits with an error. | By reading; not tested. |
-| F16 | Low | `PORCH_CHAT_PERMISSION_MODE` was read from the process only, not the env file. | Read like other settings. The key is not in the file today, so no change in behavior. | By reading. |
+| F16 | Low | `PORCH_CHAT_PERMISSION_MODE` was read from the process only, not the env file. | Read like other settings; see Rulings for the new default. | By reading; live for the process variable. |
 
-## Open, for a decision
+## Open items
 
-- **O1. Michael has no launcher.** `porch-chat` is in `/home/puck/.local/bin`;
-  the env file is mode 600, owned by puck. The PATH in this session (micgao's
-  directories) does not resolve `porch-chat`. The CLI gets there through the
-  `puck-letta` sudo wrapper in nix; porch-chat has no equivalent that I found.
-  I could not read `/home/micgao/.local/bin`, so a wrapper there is possible but
-  was not on PATH lookup here. Needs a nixcfg change, outside this repo.
-- **O2. Approval policy disagrees.** DESIGN.md says automatic allow; the README
-  and code deny unless the permission mode is unrestricted, and it is unset.
-  In the live turns the server auto-allowed Bash itself and no `can_use_tool`
-  reached the client. A thread with a different server-side mode would see
-  denials. Not changed: it is a policy decision. `LETTA_AUTO_APPROVE_TOOLS` was
-  not touched.
+- **O1. Launcher: ruled, done in the flake; one step for Michael.** See Rulings.
+- **O2. Approval policy: ruled, done.** See Rulings.
 - **O3. An unexpected socket loss, or quitting mid-reply, still stops the
   reply.** That is server behavior when no other connection is subscribed.
   Partial text is kept. After the loss, reconnect is manual (Ctrl-R). A standby
   second subscriber could cover a socket loss; not built.
 - **O4. The brief's item "disconnect mid-stream without losing a turn"** is
   therefore met for a client reconnect (F1), not for a true disconnect.
+
+## Rulings (Michael, 2026-11-24 20:56 and 21:56 EST)
+
+**Approval: automatic by default.** With `PORCH_CHAT_PERMISSION_MODE` unset,
+sessions start `mode: "unrestricted"` and delivered approvals are allowed, per
+DESIGN.md. `acceptEdits`, `standard` and `strict` are the opt-in stricter modes;
+delivered approvals are then denied. An unrecognized value stops at startup, so a
+typo in a strict mode cannot become unrestricted. `AskUserQuestion` and
+`ExitPlanMode` are still denied. Live: default ran Bash (local-conv-413); `strict`
+delivered `can_use_tool` and the client denied it (local-conv-414). Consequence,
+by reading the server source (0.34.45 checkout): the mode is kept per conversation
+and marked explicitly chosen, so opening a thread here sets it for other clients.
+`LETTA_AUTO_APPROVE_TOOLS` is untouched.
+
+**Packaging: house rule.** Every repo gets a `flake.nix` at its root the moment it
+is created, and that flake is how it is packaged and launched. No nixcfg wrapper
+was added. The flake's default package is now a launcher that re-runs the binary
+as puck (which owns the env file and token) through `sudo -u puck -H`, the same
+hop `puck-letta` makes. `.#install` hops too, unless `PORCH_CHAT_BIN_DIR` is set.
+sudo normally drops `PORCH_CHAT_*` variables set by another account.
+
+- Launch: `nix run /srv/goodfellow/repos/porch-gpui`
+- On PATH: `nix profile add /srv/goodfellow/repos/porch-gpui`
+- **Needed once, as micgao** (unless already set; I cannot read that config):
+  `git config --global --add safe.directory /srv/goodfellow/repos/porch-gpui`.
+  Nix refuses a git flake owned by another account. Verified in the mirror case
+  (puck reading a micgao-owned repo): it fails, an exact entry fixes it, and the
+  `/srv/goodfellow/repos/*` glob does not, although git accepts it.
+- Checked as puck: `nix run . -- --probe`, and `nix profile add` to a scratch
+  profile. Checked with stand-in `id` and `sudo`: both hops build the intended
+  command. **Not checked:** a real launch from Michael's account.
+- `nix run` on the checkout builds whatever is checked out, including uncommitted
+  edits. `git+file:///srv/goodfellow/repos/porch-gpui?ref=master` pins master.
+
+## Incidents during this work
+
+1. My first worktree had been removed while I was idle (by what, I do not know).
+   A script whose `cd` failed then ran in the main checkout, on Codex's
+   uncommitted `feature/targeting` work, and changed `src/approval.rs` and
+   `src/main.rs`. I reversed only my own hunks by exact text; Codex's three
+   modified files remained and `cargo check` passed. **Codex should confirm
+   `src/main.rs`**, and discard anything read or built there around 20:57 EST.
+   A stray `repos/e7.pl` was also removed.
+2. A cleanup glob of mine would have deleted `/tmp/porch-audit-review.SyQGxN`,
+   which is not mine. A safety check blocked it and nothing was deleted.
+
+## Cleanup status
+
+- Worktrees: both of mine are gone.
+- Branch: `audit/readiness` is kept until merged, then
+  `git branch -d audit/readiness`.
+- `/tmp`: my test directories are removed, by their process ids. Tests now write
+  under `target/`. Logs and undo backups remain in my session scratchpad.
+- `~/.local/bin` and `~/.local/state/porch-chat` are unchanged. Throwaway threads
+  are archived, not deleted.
 
 ## Harder than the CLI (reported, not built)
 
@@ -92,7 +138,7 @@ cancelled by accident from here.
 - Merge overlap with `feature/targeting` is likely in `state.rs` (load, save) and
   `app.rs` (`on_event` Catalog/Opened, `open`). Save now unions
   `created_conversation_ids` only; `last_conversation_id` is still last writer.
-- Throwaway threads local-conv-405 to local-conv-412 were created and archived.
+- Throwaway threads local-conv-405 to local-conv-414 were created and archived.
   All runs used a scratch `PORCH_CHAT_STATE`; `~/.local/state/porch-chat` is
   unchanged. Two TUI launches opened the pin without sending.
 - Live tests: `PORCH_CHAT_STATE=/tmp/x/state.json cargo test live_ -- --ignored

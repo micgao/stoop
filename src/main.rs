@@ -21,6 +21,17 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use serde_json::{json, Value};
 
+/// Auto-approval unless `PORCH_CHAT_PERMISSION_MODE` opts in to a stricter mode.
+fn session_mode(cfg: &config::Config) -> String {
+    match approval::session_mode(cfg.permission_mode.as_deref()) {
+        Ok(m) => m.to_string(),
+        Err(e) => {
+            eprintln!("porch-chat: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show);
@@ -64,14 +75,7 @@ fn main() {
     let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
     let local = state::LocalState::load(&cfg.state_file);
     registry.threads.extend(local.created_conversation_ids.iter().cloned());
-    // SDK permissionMode, normalized the SDK way. Unset: no mode is sent on
-    // runtime_start (it persists per conversation server-side) and the
-    // approval gate is "standard", so can_use_tool requests are denied.
-    let permission_mode = cfg
-        .permission_mode
-        .as_deref()
-        .and_then(|m| approval::normalize_mode(Some(m)))
-        .map(str::to_string);
+    let permission_mode = Some(session_mode(&cfg));
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -251,7 +255,7 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
-    let mut w = worker::Worker::new(cfg.clone(), registry.clone(), None, cmd_rx, ev_tx);
+    let mut w = worker::Worker::new(cfg.clone(), registry.clone(), Some(session_mode(cfg)), cmd_rx, ev_tx);
     w.trace = true;
     let handle = std::thread::spawn(move || w.run());
     let mut app = app::App::new(cmd_tx.clone(), registry, local.clone(), cfg.state_file.clone());
