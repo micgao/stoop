@@ -46,7 +46,7 @@ pub struct App {
     tx: Sender<Cmd>,
     registry: Registry,
     state: LocalState,
-    state_path: std::path::PathBuf,
+    state_path: Option<std::path::PathBuf>,
     threads: Vec<Thread>,
     list: ListState,
     focus: Focus,
@@ -102,7 +102,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(tx: Sender<Cmd>, registry: Registry, state: LocalState, state_path: std::path::PathBuf) -> App {
+    pub fn new(tx: Sender<Cmd>, registry: Registry, state: LocalState, state_path: Option<std::path::PathBuf>) -> App {
+        let initial_open_done = state_path.is_none();
         App {
             tx,
             registry,
@@ -113,7 +114,7 @@ impl App {
             focus: Focus::Composer,
             current: None,
             gen: 0,
-            initial_open_done: false,
+            initial_open_done,
             acc: Accumulator::default(),
             attempt_mark: 0,
             composer: String::new(),
@@ -150,10 +151,11 @@ impl App {
         let _ = self.tx.send(Cmd::Catalog);
     }
 
-    // Headless driver hooks (spike verification).
-    pub fn skip_initial_open(&mut self) {
-        self.initial_open_done = true;
+    fn save_state(&self) -> std::io::Result<()> {
+        self.state_path.as_deref().map_or(Ok(()), |path| self.state.save(path))
     }
+
+    // Headless driver hooks (spike verification).
     pub fn submit(&mut self, text: &str) {
         self.set_composer(text.to_string());
         self.send();
@@ -269,8 +271,10 @@ impl App {
                 self.last_total = None;
                 self.acc.rebase(&messages, true);
                 self.can_send = true;
-                self.state.last_conversation_id = Some(conversation_id);
-                if let Err(e) = self.state.save(&self.state_path) {
+                let saved = self.state_path.as_deref().map_or(Ok(()), |path| {
+                    self.state.remember_open(path, &conversation_id)
+                });
+                if let Err(e) = saved {
                     self.note(format!("could not save last thread: {}", e.kind()), true);
                 } else {
                     self.notice = None;
@@ -296,7 +300,7 @@ impl App {
                     self.note(format!("thread creation outcome unknown ({}); checking the catalog — draft kept", f.error), true);
                 } else {
                     self.state.pending_create = None;
-                    let _ = self.state.save(&self.state_path);
+                    let _ = self.save_state();
                     self.first_send = None;
                     self.note(format!("could not create the thread: {} — draft kept", f.error), true);
                 }
@@ -310,7 +314,7 @@ impl App {
                     }
                     Ok(None) => {
                         self.state.pending_create = None;
-                        let _ = self.state.save(&self.state_path);
+                        let _ = self.save_state();
                         let pending = self.first_send.take();
                         if let Some((text, _)) = pending {
                             // Settled: it was never created, so a create is safe now.
@@ -456,7 +460,7 @@ impl App {
             return;
         }
         if self.current.is_none() {
-            if self.new_thread_mode {
+            if self.new_thread_mode && self.initial_open_done {
                 self.first_send_create(text);
             } else {
                 // Still resuming (or the thread list failed): never turn that
@@ -470,10 +474,11 @@ impl App {
 
     /// Ctrl-N: no conversation selected; the first send creates one.
     pub fn new_thread(&mut self) {
-        if self.turn_running || self.reattached || self.creating || self.resolving {
+        if self.turn_running || self.reattached || self.creating || self.resolving || self.first_send.is_some() {
             self.note("wait for the current reply or creation to finish", true);
             return;
         }
+        self.initial_open_done = true;
         self.gen += 1;
         self.current = None;
         self.new_thread_mode = true;
@@ -512,7 +517,7 @@ impl App {
         }
         let title = title_from_draft(&text);
         self.state.pending_create = Some(PendingCreate { title: title.clone(), started_at_ms: now_ms() });
-        if let Err(e) = self.state.save(&self.state_path) {
+        if let Err(e) = self.save_state() {
             self.state.pending_create = None;
             self.note(format!("cannot record the new thread locally ({}); draft kept", e.kind()), true);
             return;
@@ -531,7 +536,7 @@ impl App {
         if !was_member {
             self.state.created_conversation_ids.push(id.clone());
         }
-        if let Err(e) = self.state.save(&self.state_path) {
+        if let Err(e) = self.save_state() {
             // Registration cannot finish: keep the draft, do not send; the next
             // Enter retries registering this id (never a second create).
             self.state.pending_create = intent;
@@ -547,7 +552,9 @@ impl App {
             self.registry.threads.push(id.clone());
         }
         let _ = self.tx.send(Cmd::Catalog);
-        self.open(id);
+        if self.first_send.is_some() {
+            self.open(id);
+        }
     }
 
     fn send_existing(&mut self, text: String, otid: String) {
@@ -744,6 +751,9 @@ impl App {
             (KeyCode::PageUp, _) => self.scroll_back += 10,
             (KeyCode::PageDown, _) => self.scroll_back = self.scroll_back.saturating_sub(10),
             (KeyCode::End, true) => self.scroll_back = 0,
+            (KeyCode::Enter | KeyCode::Char('a'), _) if self.focus == Focus::Sidebar && self.first_send.is_some() => {
+                self.note("wait for the new thread to open — draft kept", true);
+            }
             _ if self.focus == Focus::Sidebar => match k.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     let i = self.list.selected().unwrap_or(0).saturating_sub(1);
@@ -1225,13 +1235,86 @@ mod tests {
         let path = dir.join("state.json");
         let (tx, rx) = std::sync::mpsc::channel();
         let reg = Registry { pin: Some("local-conv-361".into()), threads: vec![] };
-        let mut app = App::new(tx, reg, LocalState::default(), path.clone());
-        app.skip_initial_open();
+        let mut app = App::new(tx, reg, LocalState::default(), Some(path));
+        app.initial_open_done = true;
         (app, rx, dir)
     }
 
     fn drain(rx: &std::sync::mpsc::Receiver<Cmd>) -> Vec<Cmd> {
         rx.try_iter().collect()
+    }
+
+    #[test]
+    fn headless_turn_leaves_interactive_resume_target_untouched() {
+        let (mut interactive, interactive_rx, dir) = harness("resume");
+        let path = dir.join("state.json");
+        let pin = interactive.registry.pin.clone().unwrap();
+        let remembered = "local-conv-500";
+        interactive.open(remembered.into());
+        interactive.on_event(opened(interactive.gen, remembered));
+        let before = std::fs::read(&path).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut headless = App::new(tx, interactive.registry.clone(), LocalState::default(), None);
+        headless.new_thread();
+        headless.submit("scheduled fixture");
+        headless.on_event(Event::Created(Ok("local-conv-501".into())));
+        headless.on_event(opened(headless.gen, "local-conv-501"));
+        assert!(drain(&rx).iter().any(|cmd| matches!(cmd, Cmd::Send { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut relaunched = App::new(tx, interactive.registry, LocalState::load(&path), Some(path));
+        relaunched.start();
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Catalog]));
+        let thread = |id: &str, pinned| Thread {
+            id: id.into(), title: id.into(), pinned, last_message_at: None,
+        };
+        relaunched.on_event(Event::Catalog(Ok(vec![thread(&pin, true), thread(remembered, false)])));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Open { conversation_id, .. }] if conversation_id == remembered));
+        assert!(matches!(drain(&interactive_rx).as_slice(), [Cmd::Open { .. }]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn opened(gen: u64, id: &str) -> Event {
+        Event::Opened {
+            gen, conversation_id: id.into(), model: None, context_window: None,
+            messages: vec![], has_more: false,
+        }
+    }
+
+    #[test]
+    fn startup_recovery_registers_a_thread_without_selecting_it() {
+        let (mut app, rx, dir) = harness("startup-recovery");
+        app.open("local-conv-361".into());
+        app.on_event(opened(app.gen, "local-conv-361"));
+        drain(&rx);
+        app.on_event(Event::CreateResolved(Ok(Some("local-conv-501".into()))));
+        assert!(app.is_registered("local-conv-501"));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Catalog]));
+        assert_eq!(LocalState::load(&dir.join("state.json")).last_conversation_id.as_deref(), Some("local-conv-361"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn first_send_cannot_be_redirected_from_the_sidebar() {
+        let (mut app, rx, dir) = harness("redirect");
+        let pin = app.registry.pin.clone().unwrap();
+        app.on_event(Event::Catalog(Ok(vec![Thread {
+            id: pin, title: "Pin".into(), pinned: true, last_message_at: None,
+        }])));
+        app.new_thread();
+        app.submit("draft for the new thread");
+        app.on_event(Event::Created(Ok("local-conv-500".into())));
+        let gen = app.gen;
+        drain(&rx);
+
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(drain(&rx).is_empty());
+        app.on_event(opened(gen, "local-conv-500"));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Send { gen: sent_gen, .. }] if *sent_gen == gen));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1319,7 +1402,7 @@ mod audit_tests {
         let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-state")).join(format!("{tag}-{}", std::process::id()));
         let (tx, rx) = std::sync::mpsc::channel();
         let reg = Registry { pin: Some("pin".into()), threads: vec![] };
-        (App::new(tx, reg, LocalState::default(), dir.join("state.json")), rx)
+        (App::new(tx, reg, LocalState::default(), Some(dir.join("state.json"))), rx)
     }
     fn key(app: &mut App, c: C, m: M) {
         app.on_key(K::new(c, m));
@@ -1329,7 +1412,7 @@ mod audit_tests {
         app.on_event(Event::LoopStatus { gen, status: s.into() });
     }
     fn opened(app: &mut App) {
-        app.skip_initial_open();
+        app.initial_open_done = true;
         app.open("pin".into());
         let gen = app.gen;
         app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: vec![], has_more: false });
@@ -1481,7 +1564,7 @@ mod audit_tests {
     #[test]
     fn text_typed_while_creating_survives() {
         let (mut app, rx) = mk("typed");
-        app.skip_initial_open();
+        app.initial_open_done = true;
         app.new_thread();
         app.submit("first");
         key(&mut app, C::Char('!'), M::NONE);

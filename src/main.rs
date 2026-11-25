@@ -101,7 +101,7 @@ fn main() {
         }
     };
 
-    let mut app = app::App::new(cmd_tx.clone(), registry, local, cfg.state_file.clone());
+    let mut app = app::App::new(cmd_tx.clone(), registry, local, Some(cfg.state_file.clone()));
     app.start();
     let result: io::Result<()> = (|| {
         let mut dirty = true;
@@ -249,7 +249,6 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
 
     let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
     let local = state::LocalState::load(&cfg.state_file);
-    let prior_last = local.last_conversation_id.clone();
     registry.threads.extend(local.created_conversation_ids.iter().cloned());
     let existing = registry.members();
 
@@ -258,8 +257,7 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
     let mut w = worker::Worker::new(cfg.clone(), registry.clone(), Some(session_mode(cfg)), cmd_rx, ev_tx);
     w.trace = true;
     let handle = std::thread::spawn(move || w.run());
-    let mut app = app::App::new(cmd_tx.clone(), registry, local.clone(), cfg.state_file.clone());
-    app.skip_initial_open();
+    let mut app = app::App::new(cmd_tx.clone(), registry, state::LocalState::default(), None);
 
     let t0 = Instant::now();
     let stamp = |t: &Instant| format!("{:>6.2}s", t.elapsed().as_secs_f64());
@@ -349,7 +347,9 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
             break 'run;
         }
         log.push(format!("{} sent input/create_message into {id} (composer cleared={})", stamp(&t0), app.composer_empty()));
+        let mut succeeded = false;
         let settled = pump!(240, |e| {
+            succeeded = matches!(&e, Event::TurnDone { success: true, .. });
             let label = match &e {
                 Event::Delta { msg, .. } => Some(format!("delta→{}", delta_label(msg))),
                 Event::LoopStatus { status, .. } => Some(format!("loop_status {status}")),
@@ -374,6 +374,8 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
         });
         if !settled || app.replying() {
             fail("turn did not settle".into(), &mut log);
+        } else if !succeeded {
+            fail("turn did not succeed".into(), &mut log);
         }
 
         // 4. Render the real transcript pane.
@@ -457,13 +459,10 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
         code = if log.iter().any(|l| l.starts_with("FAIL")) { 1 } else { 0 };
     }
 
-    // 6. Disconnect cleanly; leave the remembered thread as it was.
+    // 6. Disconnect cleanly.
     let _ = cmd_tx.send(Cmd::Quit);
     let joined = handle.join().is_ok();
     log.push(format!("{} worker joined cleanly={joined}", stamp(&t0)));
-    let mut st = state::LocalState::load(&cfg.state_file);
-    st.last_conversation_id = prior_last;
-    let _ = st.save(&cfg.state_file);
     for l in &log {
         println!("{l}");
     }
