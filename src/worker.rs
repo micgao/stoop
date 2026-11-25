@@ -177,10 +177,23 @@ struct Live {
     lease: Option<Lease>,
     /// The running turn is one we sent before a reconnect (`turn` is gone).
     owned: bool,
-    /// The last loop status said a turn is running.
+    /// The loop reported activity which has not since settled.
     busy: bool,
     /// An `abort_message` awaiting its response.
     abort: Option<(String, Instant)>,
+}
+
+#[derive(Default)]
+struct TurnHandoff {
+    lease: Option<Lease>,
+    owned: bool,
+    busy: bool,
+}
+
+impl Live {
+    fn take_handoff(&mut self) -> TurnHandoff {
+        TurnHandoff { lease: self.lease.take(), owned: self.owned || self.turn.is_some(), busy: self.busy }
+    }
 }
 
 /// How long an unanswered abort may hold back an idle turn's outcome.
@@ -220,14 +233,20 @@ impl Worker {
 
     /// Independent socket I/O must leave the subscribed socket able to answer
     /// pings and process turn events. The worker still owns the live socket.
-    fn while_servicing_live<T: Send>(&mut self, task: impl FnOnce() -> T + Send) -> T {
+    fn while_servicing_live<T: Send>(
+        &mut self,
+        task: impl FnOnce() -> T + Send,
+        mut on_disconnect: impl FnMut(TurnHandoff),
+    ) -> T {
         if self.live.is_none() {
             return task();
         }
         std::thread::scope(|scope| {
             let request = scope.spawn(task);
             while self.live.is_some() && !request.is_finished() {
-                self.pump();
+                if let Some(handoff) = self.pump() {
+                    on_disconnect(handoff);
+                }
             }
             request.join().expect("App Server request thread panicked")
         })
@@ -287,7 +306,7 @@ impl Worker {
                 }
                 None => {}
             }
-            self.pump();
+            drop(self.pump());
         }
         if let Some(live) = self.live.take() {
             live.conn.close();
@@ -300,7 +319,7 @@ impl Worker {
     fn catalog(&mut self) -> Result<Vec<Thread>, String> {
         let cfg = self.cfg.clone();
         let registry = self.registry.clone();
-        self.while_servicing_live(|| Self::fetch_catalog(&cfg, &registry))
+        self.while_servicing_live(|| Self::fetch_catalog(&cfg, &registry), drop)
     }
 
     fn fetch_catalog(cfg: &Config, registry: &Registry) -> Result<Vec<Thread>, String> {
@@ -382,6 +401,7 @@ impl Worker {
         let approvals = Arc::clone(&self.approvals);
         let cfg = self.cfg.clone();
         let mode = self.permission_mode.clone();
+        let mut disconnected = TurnHandoff::default();
         let result = self.while_servicing_live(|| -> Result<(Conn, Value, Value), String> {
             let mut conn = Self::connect_to(&cfg, "session")?;
             // The control handler is live from the first frame: approvals that
@@ -436,23 +456,27 @@ impl Worker {
                 return Err(error_text(&page, "conversation_messages_list"));
             }
             Ok((conn, rs, page))
-        });
+        }, |handoff| disconnected = handoff);
         for h in &handled {
             self.approval_notice(h);
         }
         // A turn still running keeps this copy's send lease across the swap;
         // it is released when the server reports the thread idle.
         match result {
-            Err(error) => self.open_failed(gen, error),
+            Err(error) => {
+                drop(disconnected);
+                self.open_failed(gen, error);
+            }
             Ok((conn, rs, page)) => {
                 // Carry ownership through any number of reconnects: after the
                 // first one there is no `turn` left to infer it from.
-                let (lease, owned, busy) = match self.live.take() {
-                    Some(old) => {
+                let TurnHandoff { lease, owned, busy } = match self.live.take() {
+                    Some(mut old) => {
+                        let handoff = old.take_handoff();
                         old.conn.close();
-                        (old.lease, old.owned || old.turn.is_some(), old.busy)
+                        handoff
                     }
-                    None => (None, false, false),
+                    None => disconnected,
                 };
                 let agent = rs.get("agent");
                 let model = agent.and_then(|a| a.get("model")).and_then(Value::as_str).map(str::to_string);
@@ -583,23 +607,27 @@ impl Worker {
         self.complete(!aborted, aborted.then(|| "interrupted".into()), None);
     }
 
-    fn pump(&mut self) {
+    fn pump(&mut self) -> Option<TurnHandoff> {
         if self.live.as_ref().and_then(|l| l.abort.as_ref()).is_some_and(|(_, at)| at.elapsed() > ABORT_ACK_TIMEOUT) {
             self.emit(Event::Notice("the server did not answer the stop request".into()));
             self.abort_answered(false);
         }
         for _ in 0..256 {
-            let Some(live) = self.live.as_mut() else { return };
+            let live = self.live.as_mut()?;
             match live.conn.poll() {
                 Ok(Some(m)) => self.dispatch(m),
-                Ok(None) => return,
+                Ok(None) => return None,
                 Err(error) => {
-                    let live = self.live.take().unwrap();
-                    self.emit(Event::Disconnected { gen: live.gen, error });
-                    return;
+                    let mut dead = self.live.take().unwrap();
+                    let gen = dead.gen;
+                    let handoff = dead.take_handoff();
+                    drop(dead);
+                    self.emit(Event::Disconnected { gen, error });
+                    return Some(handoff);
                 }
             }
         }
+        None
     }
 
     fn complete(&mut self, success: bool, stop_reason: Option<String>, detail: Option<String>) {
@@ -608,6 +636,8 @@ impl Worker {
             return; // duplicate terminal signal
         }
         live.abort = None;
+        // The terminal frame can precede the next loop-status broadcast.
+        live.busy = false;
         if live.recovery.is_none() {
             live.lease = None; // release after the turn's final cleanup
         }
@@ -1192,6 +1222,8 @@ mod fake_server {
     struct Script {
         fail_history: AtomicBool,
         fail_start: AtomicBool,
+        close_original_on_replacement: AtomicBool,
+        original_closed: AtomicBool,
         watchdog: AtomicBool,
         pongs: AtomicUsize,
         /// Connections currently subscribed by `runtime_start`.
@@ -1220,9 +1252,17 @@ mod fake_server {
         let mut ws = accept(tcp).unwrap();
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(5))).unwrap();
         let mut subscribed = false;
+        let mut original = false;
+        let mut closing = false;
         let mut ping_at = None;
         loop {
             if subscribed {
+                if original && !closing && s.close_original_on_replacement.load(SeqCst)
+                    && s.subscribed.load(SeqCst) > 1
+                {
+                    closing = true;
+                    let _ = ws.close(None);
+                }
                 if s.watchdog.load(SeqCst) && s.pongs.load(SeqCst) < 3 {
                     match ping_at {
                         Some(at) if Instant::now() >= at => break,
@@ -1259,10 +1299,18 @@ mod fake_server {
                 }
                 "runtime_start" => {
                     subscribed = true;
-                    s.subscribed.fetch_add(1, SeqCst);
+                    original = s.subscribed.fetch_add(1, SeqCst) == 0;
                     json!({"type": "runtime_start_response", "request_id": id, "success": true, "runtime": {"agent_id": "agent", "conversation_id": "conv"}})
                 }
-                "conversation_messages_list" => json!({"type": "conversation_messages_list_response", "request_id": id, "success": !s.fail_history.load(SeqCst), "messages": []}),
+                "conversation_messages_list" => {
+                    if !original && s.close_original_on_replacement.load(SeqCst) {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !s.original_closed.load(SeqCst) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    json!({"type": "conversation_messages_list_response", "request_id": id, "success": !s.fail_history.load(SeqCst), "messages": []})
+                }
                 "conversation_list" => {
                     s.wait_for_heartbeat();
                     json!({"type": "conversation_list_response", "request_id": id, "success": true, "conversations": s.rows.lock().unwrap().clone()})
@@ -1277,6 +1325,9 @@ mod fake_server {
         }
         if subscribed && s.subscribed.fetch_sub(1, SeqCst) == 1 {
             s.dropped_to_zero.store(true, SeqCst);
+        }
+        if closing {
+            s.original_closed.store(true, SeqCst);
         }
     }
 
@@ -1333,7 +1384,7 @@ mod fake_server {
         fn settle(&mut self) -> Vec<Event> {
             let end = Instant::now() + Duration::from_millis(200);
             while Instant::now() < end {
-                self.w.pump();
+                drop(self.w.pump());
             }
             self.events()
         }
@@ -1395,6 +1446,51 @@ mod fake_server {
         assert!(r.leased());
         let ev = r.status("WAITING_ON_INPUT");
         assert!(ev.iter().any(|e| matches!(e, Event::TurnDone { gen: 2, success: true, .. })));
+    }
+
+    #[test]
+    fn replacement_inherits_lease_and_stop_rights_if_old_socket_dies() {
+        let mut r = Rig::new("replacement-handoff");
+        r.turn(1);
+        r.s.close_original_on_replacement.store(true, SeqCst);
+        r.w.open("conv".into(), 2);
+        let events = r.events();
+        assert!(events.iter().any(|e| matches!(e, Event::Disconnected { gen: 1, .. })));
+        assert!(events.iter().any(|e| matches!(e, Event::Opened { gen: 2, .. })));
+        assert!(!r.s.dropped_to_zero.load(SeqCst));
+        assert!(r.leased());
+        r.w.interrupt(2);
+        r.settle();
+        assert_eq!(r.s.aborts.lock().unwrap().len(), 1);
+        r.status("WAITING_ON_INPUT");
+        assert!(!r.leased());
+    }
+
+    #[test]
+    fn failed_replacement_releases_lease_if_old_socket_dies() {
+        let mut r = Rig::new("replacement-failed");
+        r.turn(1);
+        r.s.close_original_on_replacement.store(true, SeqCst);
+        r.s.fail_history.store(true, SeqCst);
+        r.w.open("conv".into(), 2);
+        let events = r.events();
+        assert!(events.iter().any(|e| matches!(e, Event::Disconnected { gen: 1, .. })));
+        assert!(events.iter().any(|e| matches!(e, Event::OpenFailed { gen: 2, kept: None, .. })));
+        assert!(!r.leased());
+    }
+
+    #[test]
+    fn terminal_turn_allows_follow_up_before_idle_status() {
+        let mut r = Rig::new("terminal-before-idle");
+        r.turn(1);
+        let events = r.push(json!({"type": "stream_delta", "delta": {
+            "message_type": "stop_reason", "stop_reason": "end_turn"
+        }}));
+        assert_eq!(done(&events), Some(true));
+        r.w.send(1, "follow-up".into(), "next".into());
+        assert!(!r.events().iter().any(|e| matches!(e, Event::SendFailed { .. })));
+        assert!(r.w.live.as_ref().unwrap().turn.is_some());
+        assert!(r.leased());
     }
 
     #[test]
