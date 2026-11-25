@@ -102,13 +102,41 @@ impl LocalState {
             .unwrap_or_default()
     }
 
-    /// Atomic: write a sibling temp file, then rename over.
+    /// Save registry and create intent while preserving the resume target.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        Self::update(path, |disk| {
+            for id in &self.created_conversation_ids {
+                if !disk.created_conversation_ids.contains(id) {
+                    disk.created_conversation_ids.push(id.clone());
+                }
+            }
+            disk.pending_create = self.pending_create.clone();
+        })
+    }
+
+    pub fn remember_open(&mut self, path: &Path, id: &str) -> std::io::Result<()> {
+        Self::update(path, |disk| disk.last_conversation_id = Some(id.to_owned()))?;
+        self.last_conversation_id = Some(id.to_owned());
+        Ok(())
+    }
+
+    /// Serialize read-modify-write operations and atomically replace the file.
+    fn update(path: &Path, change: impl FnOnce(&mut Self)) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
+        let lock_dir = crate::lease::lock_dir(path);
+        fs::create_dir_all(&lock_dir)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_dir.join(".local-state-lock"))?;
+        lock.lock()?;
+        let mut disk = Self::load(path);
+        change(&mut disk);
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(self)?))?;
+        fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&disk)?))?;
         fs::rename(&tmp, path)
     }
 }
@@ -139,8 +167,26 @@ mod tests {
     fn state_roundtrip() {
         let dir = std::env::temp_dir().join(format!("porch-chat-test-{}", std::process::id()));
         let p = dir.join("state.json");
-        LocalState { last_conversation_id: Some("local-conv-1".into()), ..Default::default() }.save(&p).unwrap();
+        LocalState::default().remember_open(&p, "local-conv-1").unwrap();
         assert_eq!(LocalState::load(&p).last_conversation_id.as_deref(), Some("local-conv-1"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_registry_save_cannot_move_the_resume_target() {
+        let dir = std::env::temp_dir().join(format!("porch-chat-target-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let mut active = LocalState::default();
+        active.remember_open(&path, "conv-a").unwrap();
+        let mut stale = LocalState::load(&path);
+        active.remember_open(&path, "conv-b").unwrap();
+        stale.created_conversation_ids.push("conv-c".into());
+        stale.save(&path).unwrap();
+        assert_eq!(LocalState::load(&path).last_conversation_id.as_deref(), Some("conv-b"));
+        active.remember_open(&path, "conv-d").unwrap();
+        let disk = LocalState::load(&path);
+        assert_eq!(disk.last_conversation_id.as_deref(), Some("conv-d"));
+        assert_eq!(disk.created_conversation_ids, ["conv-c"]);
         let _ = fs::remove_dir_all(dir);
     }
 
