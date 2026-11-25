@@ -1518,7 +1518,7 @@ mod live {
     #[ignore = "live App Server"]
     fn live_app_reconnects_twice_mid_stream() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut r = Rig::new("porch-chat integration: app reconnect");
+        let r = Rig::new("porch-chat integration: app reconnect");
         let reg = Registry { pin: Some(r.id.clone()), threads: vec![] };
         let mut app = crate::app::App::new(r.tx.clone(), reg, LocalState::default(), None);
         fn drive(r: &Rig, app: &mut crate::app::App, secs: u64, stop: &mut dyn FnMut(&Event) -> bool) -> bool {
