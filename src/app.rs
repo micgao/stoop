@@ -10,7 +10,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use crate::state::{choose_initial, now_ms, LocalState, PendingCreate, Registry};
+use crate::lease::Lease;
+use crate::state::{choose_initial, LocalState, PendingCreate, Registry};
 use crate::transcript::{Accumulator, Kind, Row, SdkMsg, ToolStatus};
 use crate::worker::{Cmd, Event, Thread, Usage};
 
@@ -42,6 +43,19 @@ enum Conn {
     Offline,
 }
 
+/// A draft waiting for its new thread; it may only go to that thread.
+struct FirstSend {
+    text: String,
+    otid: String,
+    target: Option<String>,
+}
+
+impl FirstSend {
+    fn new(text: String) -> FirstSend {
+        FirstSend { text, otid: new_otid(), target: None }
+    }
+}
+
 pub struct App {
     tx: Sender<Cmd>,
     registry: Registry,
@@ -64,6 +78,8 @@ pub struct App {
     /// A turn this client did not start (or lost track of on a reconnect) is
     /// running in the open thread, per the server's loop status.
     attached: bool,
+    /// A turn we only partly saw ran here: history is reloaded once it ends.
+    reconcile: bool,
     /// The attached turn is one we sent before a reconnect. Our connection is
     /// what keeps it alive on the server: leaving the thread would stop it.
     reattached: bool,
@@ -84,7 +100,11 @@ pub struct App {
     creating: bool,
     resolving: bool,
     /// The draft (and its otid) waiting for its new thread to open.
-    first_send: Option<(String, String)>,
+    first_send: Option<FirstSend>,
+    /// This instance's recorded creation, and the lock that marks it owned.
+    intent: Option<PendingCreate>,
+    intent_lease: Option<Lease>,
+    abandoned_checked: bool,
     /// Created on the server but not yet saved to local state.
     unregistered_id: Option<String>,
     conn: Conn,
@@ -121,6 +141,7 @@ impl App {
             cursor: 0,
             new_thread_mode: false,
             attached: false,
+            reconcile: false,
             reattached: false,
             quit_armed: false,
             in_flight: None,
@@ -134,6 +155,9 @@ impl App {
             creating: false,
             resolving: false,
             first_send: None,
+            intent: None,
+            intent_lease: None,
+            abandoned_checked: false,
             unregistered_id: None,
             conn: Conn::Connecting,
             loop_status: None,
@@ -151,14 +175,87 @@ impl App {
         let _ = self.tx.send(Cmd::Catalog);
     }
 
-    fn save_state(&self) -> std::io::Result<()> {
-        self.state_path.as_deref().map_or(Ok(()), |path| self.state.save(path))
+    fn begin_intent(&mut self, title: String) -> Result<(), String> {
+        let intent = PendingCreate::new(title);
+        if let Some(path) = &self.state_path {
+            // Lock first: a recorded intent without its lock reads as abandoned.
+            let lease = crate::lease::acquire(&crate::lease::lock_dir(path), &intent.lease_name()).map_err(|e| e.to_string())?;
+            if let Err(e) = LocalState::add_intent(path, &intent) {
+                crate::lease::discard(&crate::lease::lock_dir(path), &intent.lease_name(), lease);
+                return Err(e.kind().to_string());
+            }
+            self.intent_lease = Some(lease);
+        }
+        self.intent = Some(intent);
+        Ok(())
+    }
+
+    /// Settle the recorded intent: it comes off disk before its lock goes.
+    fn end_intent(&mut self) -> std::io::Result<()> {
+        if let (Some(path), Some(intent)) = (&self.state_path, &self.intent) {
+            LocalState::clear_intent(path, &intent.id)?;
+        }
+        self.drop_intent();
+        Ok(())
+    }
+
+    fn drop_intent(&mut self) {
+        let intent = self.intent.take();
+        if let (Some(path), Some(intent), Some(lease)) = (&self.state_path, intent, self.intent_lease.take()) {
+            crate::lease::discard(&crate::lease::lock_dir(path), &intent.lease_name(), lease);
+        }
+    }
+
+    /// Take over an intent whose owner is gone. A live instance holds its own.
+    fn claim_abandoned(&mut self) {
+        let Some(path) = self.state_path.clone().filter(|_| self.intent.is_none()) else { return };
+        let dir = crate::lease::lock_dir(&path);
+        for intent in LocalState::load(&path).pending_creates {
+            let Ok(lease) = crate::lease::acquire(&dir, &intent.lease_name()) else { continue };
+            // Its owner may have settled it between our read and the lock.
+            if LocalState::load(&path).pending_creates.contains(&intent) {
+                self.intent = Some(intent);
+                self.intent_lease = Some(lease);
+                return;
+            }
+            crate::lease::discard(&dir, &intent.lease_name(), lease);
+        }
+    }
+
+    /// Resolve creates left uncertain by earlier runs, one at a time.
+    fn recover_abandoned(&mut self) {
+        if self.creating || self.resolving || self.intent.is_some() {
+            return;
+        }
+        self.claim_abandoned();
+        self.resolve();
+    }
+
+    fn resolve(&mut self) {
+        if let Some(intent) = self.intent.clone() {
+            self.resolving = true;
+            let _ = self.tx.send(Cmd::ResolveCreate { intent });
+        }
+    }
+
+    /// Reload history after a turn we only partly saw. A page already on its
+    /// way may predate the end of that turn, so it does not count.
+    fn try_reconcile(&mut self) {
+        if self.reconcile && !self.attached && self.can_send && !self.loading_history {
+            self.reconcile = false;
+            self.loading_history = true;
+            let _ = self.tx.send(Cmd::LoadOlder { gen: self.gen, limit: self.history_limit });
+        }
     }
 
     // Headless driver hooks (spike verification).
     pub fn submit(&mut self, text: &str) {
         self.set_composer(text.to_string());
         self.send();
+    }
+    #[cfg(test)]
+    pub fn start_in(&mut self, id: &str) {
+        self.open(id.to_string());
     }
     pub fn replying(&self) -> bool {
         self.turn_running
@@ -182,10 +279,10 @@ impl App {
         self.composer.is_empty()
     }
     pub fn pending_create_recorded(&self) -> bool {
-        self.state.pending_create.is_some()
+        self.intent.is_some()
     }
     pub fn is_registered(&self, id: &str) -> bool {
-        self.state.created_conversation_ids.iter().any(|c| c == id) && self.state.pending_create.is_none()
+        self.state.created_conversation_ids.iter().any(|c| c == id) && self.intent.is_none()
     }
 
     fn set_composer(&mut self, s: String) {
@@ -242,14 +339,12 @@ impl App {
                             self.note("no porch pin configured: your first message creates a thread", false);
                         }
                     }
-                    // A create left uncertain by an earlier run: resolve it now so
-                    // it is found before anything is created again.
-                    if let Some(intent) = self.state.pending_create.clone() {
-                        if !self.resolving {
-                            self.resolving = true;
-                            let _ = self.tx.send(Cmd::ResolveCreate { intent });
-                        }
-                    }
+                }
+                // A create left uncertain by an earlier run: resolve it now so
+                // it is found before anything is created again.
+                if !self.abandoned_checked {
+                    self.abandoned_checked = true;
+                    self.recover_abandoned();
                 }
                 self.sync_selection();
             }
@@ -270,6 +365,8 @@ impl App {
                 self.scroll_back = 0;
                 self.last_total = None;
                 self.acc.rebase(&messages, true);
+                self.attempt_mark = self.acc.len(); // the old mark was for other rows
+                self.reconcile = false;
                 self.can_send = true;
                 let saved = self.state_path.as_deref().map_or(Ok(()), |path| {
                     self.state.remember_open(path, &conversation_id)
@@ -280,9 +377,12 @@ impl App {
                     self.notice = None;
                 }
                 self.sync_selection();
-                if let Some((text, otid)) = self.first_send.take() {
+                if let Some(f) = self.first_send.take() {
                     // The new thread is created, registered and open: send now.
-                    self.send_existing(text, otid);
+                    // Any other thread opening just leaves the draft in place.
+                    if f.target.as_deref() == Some(conversation_id.as_str()) {
+                        self.send_existing(f.text, f.otid);
+                    }
                 }
             }
             Event::Created(Ok(id)) => {
@@ -293,14 +393,11 @@ impl App {
                 self.creating = false;
                 if f.uncertain {
                     // It may exist: keep the intent and resolve before any retry.
-                    self.resolving = true;
-                    if let Some(intent) = self.state.pending_create.clone() {
-                        let _ = self.tx.send(Cmd::ResolveCreate { intent });
-                    }
+                    self.resolve();
                     self.note(format!("thread creation outcome unknown ({}); checking the catalog — draft kept", f.error), true);
                 } else {
-                    self.state.pending_create = None;
-                    let _ = self.save_state();
+                    // If this fails the intent stays and the next Enter resolves it.
+                    let _ = self.end_intent();
                     self.first_send = None;
                     self.note(format!("could not create the thread: {} — draft kept", f.error), true);
                 }
@@ -313,12 +410,12 @@ impl App {
                         self.register_created(id);
                     }
                     Ok(None) => {
-                        self.state.pending_create = None;
-                        let _ = self.save_state();
                         let pending = self.first_send.take();
-                        if let Some((text, _)) = pending {
+                        if let Err(e) = self.end_intent() {
+                            self.note(format!("cannot update local state ({}); draft kept", e.kind()), true);
+                        } else if let Some(f) = pending {
                             // Settled: it was never created, so a create is safe now.
-                            self.first_send_create(text);
+                            self.first_send_create(f.text);
                         } else {
                             self.note("the earlier thread creation did not go through", false);
                         }
@@ -328,8 +425,26 @@ impl App {
                         self.note(format!("could not resolve the earlier thread creation: {e} — press Enter to check again (draft kept)"), true);
                     }
                 }
+                if self.first_send.is_none() {
+                    self.recover_abandoned();
+                }
             }
-            Event::OpenFailed { gen, error } if gen == self.gen => {
+            Event::OpenFailed { gen, error, kept: Some(busy) } if gen == self.gen => {
+                // Still on the previous connection. Events it sent under the
+                // old generation were dropped, so the worker says where it is.
+                self.conn = Conn::Online;
+                self.can_send = true;
+                self.usage_stale = false;
+                self.attached = busy;
+                self.reattached &= busy;
+                self.reconcile = true;
+                if !busy {
+                    self.loop_status = Some("WAITING_ON_INPUT".into());
+                    self.try_reconcile();
+                }
+                self.note(format!("reconnect failed: {error} — still on the previous connection (Ctrl-R to retry)"), true);
+            }
+            Event::OpenFailed { gen, error, .. } if gen == self.gen => {
                 self.first_send = None;
                 self.reattached = false; // both sockets are gone
                 self.conn = Conn::Offline;
@@ -347,18 +462,14 @@ impl App {
             },
             Event::Usage { gen, usage } if gen == self.gen => self.turn_usage = Some(usage),
             Event::LoopStatus { gen, status } if gen == self.gen => {
-                // A parked approval is the worker's recovery path, not a
-                // running reply: it does not block sending.
-                let busy = !matches!(status.as_str(), "WAITING_ON_INPUT" | "WAITING_ON_APPROVAL");
+                let busy = crate::worker::loop_busy(&status);
                 if !self.turn_running {
-                    if self.attached && status == "WAITING_ON_INPUT" && self.can_send && !self.loading_history {
-                        // The turn we only partly saw is over: fold in the record.
-                        self.loading_history = true;
-                        let _ = self.tx.send(Cmd::LoadOlder { gen, limit: self.history_limit });
-                    }
                     self.attached = busy;
+                    self.reconcile |= busy;
                     if status == "WAITING_ON_INPUT" {
                         self.reattached = false;
+                        // The turn we only partly saw is over: fold in the record.
+                        self.try_reconcile();
                     }
                 }
                 self.loop_status = Some(status);
@@ -394,6 +505,7 @@ impl App {
                 self.in_flight = None; // outcome unknown: history decides
                 self.attached = false;
                 self.reattached = false;
+                self.reconcile = false; // the reopen reloads
                 self.loading_history = false;
                 self.conn = Conn::Offline;
                 self.can_send = false;
@@ -415,11 +527,19 @@ impl App {
                         // drop newer live fragments.
                         self.acc.rebase(&messages, true);
                         self.last_total = None;
+                        if self.turn_running {
+                            // Older rows shifted ours: the attempt starts after its message.
+                            let otid = self.in_flight.as_ref().map(|f| f.1.as_str());
+                            self.attempt_mark = otid.and_then(|o| self.acc.after_user(o)).unwrap_or(self.acc.len());
+                        }
                         self.history_limit = limit;
                         self.has_more = has_more;
                         self.notice = None;
                     }
-                    Err(e) => self.note(format!("load older failed: {e}"), true),
+                    Err(e) => self.note(format!("loading history failed: {e} — Ctrl-R reloads"), true),
+                }
+                if self.loop_status.as_deref() == Some("WAITING_ON_INPUT") {
+                    self.try_reconcile();
                 }
             }
             Event::Renamed(Ok((id, title))) => {
@@ -503,27 +623,25 @@ impl App {
             return;
         }
         if let Some(id) = self.unregistered_id.take() {
-            self.first_send = Some((text, new_otid()));
+            self.first_send = Some(FirstSend::new(text));
             self.register_created(id);
             return;
         }
-        if let Some(intent) = self.state.pending_create.clone() {
+        self.claim_abandoned();
+        if self.intent.is_some() {
             // An earlier create is unresolved: settle it before creating again.
-            self.resolving = true;
-            self.first_send = Some((text, new_otid()));
+            self.first_send = Some(FirstSend::new(text));
             self.note("checking whether the earlier thread creation went through…", false);
-            let _ = self.tx.send(Cmd::ResolveCreate { intent });
+            self.resolve();
             return;
         }
         let title = title_from_draft(&text);
-        self.state.pending_create = Some(PendingCreate { title: title.clone(), started_at_ms: now_ms() });
-        if let Err(e) = self.save_state() {
-            self.state.pending_create = None;
-            self.note(format!("cannot record the new thread locally ({}); draft kept", e.kind()), true);
+        if let Err(e) = self.begin_intent(title.clone()) {
+            self.note(format!("cannot record the new thread locally ({e}); draft kept"), true);
             return;
         }
         self.creating = true;
-        self.first_send = Some((text, new_otid()));
+        self.first_send = Some(FirstSend::new(text));
         self.note("creating thread…", false);
         let _ = self.tx.send(Cmd::Create { summary: title });
     }
@@ -531,28 +649,29 @@ impl App {
     /// Register a created thread in local state, then open it; the pending
     /// first send goes out on `Opened`.
     fn register_created(&mut self, id: String) {
-        let intent = self.state.pending_create.take();
-        let was_member = self.state.created_conversation_ids.contains(&id);
-        if !was_member {
-            self.state.created_conversation_ids.push(id.clone());
-        }
-        if let Err(e) = self.save_state() {
+        let intent_id = self.intent.as_ref().map(|p| p.id.clone());
+        let saved = match &self.state_path {
+            Some(path) => self.state.register(path, &id, intent_id.as_deref()),
+            None => {
+                self.state.add_created(std::slice::from_ref(&id));
+                Ok(())
+            }
+        };
+        if let Err(e) = saved {
             // Registration cannot finish: keep the draft, do not send; the next
             // Enter retries registering this id (never a second create).
-            self.state.pending_create = intent;
-            if !was_member {
-                self.state.created_conversation_ids.retain(|c| c != &id);
-            }
             self.unregistered_id = Some(id.clone());
             self.first_send = None;
             self.note(format!("created {id} but could not register it ({}); draft kept", e.kind()), true);
             return;
         }
+        self.drop_intent();
         if !self.registry.threads.contains(&id) {
             self.registry.threads.push(id.clone());
         }
         let _ = self.tx.send(Cmd::Catalog);
-        if self.first_send.is_some() {
+        if let Some(f) = self.first_send.as_mut() {
+            f.target = Some(id.clone());
             self.open(id);
         }
     }
@@ -1328,7 +1447,7 @@ mod tests {
         assert!(app.pending_create_recorded(), "intent written before create");
         assert!(!app.composer_empty(), "draft kept until the thread exists");
         // Intent is on disk, not only in memory.
-        assert!(LocalState::load(&dir.join("state.json")).pending_create.is_some());
+        assert!(!LocalState::load(&dir.join("state.json")).pending_creates.is_empty());
 
         app.on_event(Event::Created(Ok("local-conv-500".into())));
         assert!(app.is_registered("local-conv-500"));
@@ -1506,6 +1625,130 @@ mod audit_tests {
         assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::LoadOlder { limit: 100, .. }]));
         app.submit("second message");
         assert!(rx.try_iter().any(|c| matches!(c, Cmd::Send { .. })));
+    }
+    fn history(app: &mut App, result: Result<(Vec<serde_json::Value>, bool), String>) {
+        let gen = app.gen;
+        app.on_event(Event::History { gen, conversation_id: "pin".into(), limit: 100, result });
+    }
+    #[test]
+    fn idle_during_load_older_still_reloads_afterwards() {
+        let (mut app, rx) = mk("recon");
+        opened(&mut app);
+        status(&mut app, "PROCESSING_API_RESPONSE");
+        app.has_more = true;
+        key(&mut app, C::Char('o'), M::CONTROL);
+        rx.try_iter().count();
+        status(&mut app, "WAITING_ON_INPUT");
+        assert!(rx.try_iter().next().is_none());
+        history(&mut app, Ok((vec![], false))); // fetched before the turn ended
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::LoadOlder { .. }]));
+        history(&mut app, Ok((vec![], false)));
+        assert!(rx.try_iter().next().is_none(), "reload loop");
+    }
+    #[test]
+    fn a_page_during_the_turn_is_not_the_final_one() {
+        let (mut app, rx) = mk("recon2");
+        opened(&mut app);
+        status(&mut app, "PROCESSING_API_RESPONSE");
+        app.has_more = true;
+        key(&mut app, C::Char('o'), M::CONTROL);
+        history(&mut app, Err("timed out".into()));
+        status(&mut app, "WAITING_ON_APPROVAL");
+        rx.try_iter().count();
+        status(&mut app, "WAITING_ON_INPUT");
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::LoadOlder { .. }]));
+    }
+    #[test]
+    fn failed_reconnect_goes_back_to_the_kept_connection() {
+        for busy in [true, false] {
+            let (mut app, rx) = mk("kept");
+            opened(&mut app);
+            app.submit("hi");
+            key(&mut app, C::Char('r'), M::CONTROL);
+            rx.try_iter().count();
+            let gen = app.gen;
+            app.on_event(Event::OpenFailed { gen, error: "x".into(), kept: Some(busy) });
+            app.submit("next");
+            let sent = rx.try_iter().any(|c| matches!(c, Cmd::Send { .. }));
+            assert_eq!(sent, !busy);
+            assert_eq!(app.reattached, busy);
+        }
+    }
+    #[test]
+    fn retry_after_load_older_or_reconnect_keeps_earlier_rows() {
+        let page = |n: usize| (0..n).map(|i| serde_json::json!({"message_type": "assistant_message", "id": format!("m{i}"), "otid": format!("h{i}"), "content": "old"})).collect::<Vec<_>>();
+        let retry = |app: &mut App| {
+            let gen = app.gen;
+            app.on_event(Event::Delta { gen, msg: SdkMsg::Retry { reason: "r".into(), attempt: 1, max_attempts: 3, run_id: None } });
+        };
+        let (mut app, _rx) = mk("mark");
+        opened(&mut app);
+        app.submit("hi");
+        history(&mut app, Ok((page(5), false)));
+        retry(&mut app);
+        assert_eq!(app.rows().len(), 6);
+        key(&mut app, C::Char('r'), M::CONTROL);
+        let gen = app.gen;
+        app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: page(9), has_more: false });
+        retry(&mut app);
+        assert_eq!(app.rows().len(), 9);
+    }
+    #[test]
+    fn first_send_draft_only_goes_to_its_own_thread() {
+        let (mut app, rx) = mk("target");
+        app.initial_open_done = true;
+        app.new_thread();
+        app.submit("for the new thread");
+        app.on_event(Event::Created(Ok("conv-9".into())));
+        app.open("pin".into()); // by whatever path
+        let gen = app.gen;
+        app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: vec![], has_more: false });
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::Send { .. })));
+        assert_eq!(app.composer, "for the new thread");
+    }
+    #[test]
+    fn concurrent_creates_keep_their_own_intents() {
+        let (mut a, _ra) = mk("intents");
+        let path = a.state_path.clone().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let (mut b, rb) = mk("intents");
+        for x in [&mut a, &mut b] {
+            x.initial_open_done = true;
+            x.new_thread();
+            x.submit("same");
+        }
+        assert_eq!(LocalState::load(&path).pending_creates.len(), 2);
+        // A settles: B's intent survives, and a third launch cannot take it.
+        a.on_event(Event::Created(Ok("conv-a".into())));
+        assert_eq!(LocalState::load(&path).pending_creates, vec![b.intent.clone().unwrap()]);
+        let launch = || {
+            let (mut c, rc) = mk("intents");
+            c.on_event(Event::Catalog(Ok(vec![])));
+            let resolving = rc.try_iter().any(|m| matches!(m, Cmd::ResolveCreate { .. }));
+            (c, resolving)
+        };
+        assert!(!launch().1, "claimed a live instance's creation");
+        // B dies mid-create: now the next launch resolves it.
+        drop((b, rb));
+        let (mut c, resolving) = launch();
+        assert!(resolving);
+        c.on_event(Event::CreateResolved(Ok(None)));
+        assert!(LocalState::load(&path).pending_creates.is_empty());
+        assert!(!std::fs::read_dir(path.with_file_name("locks")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("create-")));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[test]
+    fn ctrl_n_before_the_catalog_still_recovers_abandoned_creates() {
+        let (mut app, rx) = mk("early-n");
+        let path = app.state_path.clone().unwrap();
+        LocalState::add_intent(&path, &PendingCreate::new("old".into())).unwrap();
+        app.start();
+        app.new_thread();
+        app.on_event(Event::Catalog(Ok(vec![])));
+        let cmds: Vec<_> = rx.try_iter().collect();
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::ResolveCreate { .. })));
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::Open { .. })), "startup selection overrode Ctrl-N");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
     #[test]
     fn idle_status_after_our_own_turn_does_not_reload() {

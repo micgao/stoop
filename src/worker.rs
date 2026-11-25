@@ -3,14 +3,14 @@
 //! time; management reads use a short-lived socket, closed after use.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::approval::{Approvals, Handled};
 use crate::config::{self, Config};
-use crate::lease::Lease;
-use crate::state::{parse_iso_utc_ms, PendingCreate, Registry};
+use crate::lease::{Lease, LeaseError};
+use crate::state::{parse_iso_utc_ms, LocalState, PendingCreate, Registry};
 use crate::transcript::{transform_stream_delta, SdkMsg};
 use crate::transport::{ensure, error_text, Conn};
 
@@ -61,7 +61,9 @@ pub enum Event {
     Catalog(Result<Vec<Thread>, String>),
     Opening { gen: u64 },
     Opened { gen: u64, conversation_id: String, model: Option<String>, context_window: Option<u64>, messages: Vec<Value>, has_more: bool },
-    OpenFailed { gen: u64, error: String },
+    /// `kept`: the previous connection to this same thread is still live and
+    /// now answers to `gen`; the value says whether a turn is running on it.
+    OpenFailed { gen: u64, error: String, kept: Option<bool> },
     Delta { gen: u64, msg: SdkMsg },
     Usage { gen: u64, usage: Usage },
     LoopStatus { gen: u64, status: String },
@@ -79,10 +81,19 @@ pub enum Event {
     Trace(String),
 }
 
+/// A parked approval is the worker's recovery path, not a running reply: it
+/// does not block sending.
+pub fn loop_busy(status: &str) -> bool {
+    !matches!(status, "WAITING_ON_INPUT" | "WAITING_ON_APPROVAL")
+}
+
 struct Turn {
     evidence: bool,
     requires_approval_stop: bool,
-    abort_requested: bool,
+    /// The server acknowledged that it aborted this turn.
+    aborted: bool,
+    /// The loop went idle while an abort was still unacknowledged.
+    idle: bool,
 }
 
 /// Per-turn usage ledger. One entry per `usage_statistics` step, deduped by
@@ -163,7 +174,16 @@ struct Live {
     recovering: bool,
     /// Cross-instance send lease, held through a turn or a recovery.
     lease: Option<Lease>,
+    /// The running turn is one we sent before a reconnect (`turn` is gone).
+    owned: bool,
+    /// The last loop status said a turn is running.
+    busy: bool,
+    /// An `abort_message` awaiting its response.
+    abort: Option<(String, Instant)>,
 }
+
+/// How long an unanswered abort may hold back an idle turn's outcome.
+const ABORT_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Worker {
     cfg: Config,
@@ -331,7 +351,7 @@ impl Worker {
         }
         self.emit(Event::Opening { gen });
         if !self.registry.members().contains(&conversation_id) {
-            self.emit(Event::OpenFailed { gen, error: "conversation is not in the porch registry".into() });
+            self.open_failed(gen, old, "conversation is not in the porch registry".into());
             return;
         }
         let mut buffered: Vec<Value> = Vec::new();
@@ -400,16 +420,17 @@ impl Worker {
         }
         // A turn still running keeps this copy's send lease across the swap;
         // it is released when the server reports the thread idle.
-        let mut lease = None;
-        if let Some(mut o) = old.take() {
-            if result.is_ok() && o.turn.is_some() {
-                lease = o.lease.take();
-            }
-            o.conn.close();
-        }
         match result {
-            Err(error) => self.emit(Event::OpenFailed { gen, error }),
+            Err(error) => self.open_failed(gen, old, error),
             Ok((conn, rs, page)) => {
+                // Carry ownership through any number of reconnects: after the
+                // first one there is no `turn` left to infer it from.
+                let (mut lease, mut owned) = (None, false);
+                if let Some(mut o) = old.take() {
+                    lease = o.lease.take();
+                    owned = o.owned || o.turn.is_some();
+                    o.conn.close();
+                }
                 let agent = rs.get("agent");
                 let model = agent.and_then(|a| a.get("model")).and_then(Value::as_str).map(str::to_string);
                 let context_window = agent.and_then(|a| {
@@ -429,6 +450,9 @@ impl Worker {
                     recovery: None,
                     recovering: false,
                     lease,
+                    owned,
+                    busy: false,
+                    abort: None,
                 });
                 self.emit(Event::Opened { gen, conversation_id, model, context_window, messages, has_more });
                 for m in buffered {
@@ -436,6 +460,14 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// A failed reconnect must not cost the running turn: the old socket may be
+    /// its last subscriber, so it stays, answering to the new generation.
+    fn open_failed(&mut self, gen: u64, old: Option<Live>, error: String) {
+        let kept = old.as_ref().map(|o| o.turn.is_some() || o.busy);
+        self.live = old.map(|o| Live { gen, ..o });
+        self.emit(Event::OpenFailed { gen, error, kept });
     }
 
     /// `{type:"input", runtime, payload:{kind:"create_message", ...}}` —
@@ -472,9 +504,11 @@ impl Worker {
         });
         match live.conn.send(&cmd) {
             Ok(()) => {
-                live.turn = Some(Turn { evidence: false, requires_approval_stop: false, abort_requested: false });
+                live.turn = Some(Turn { evidence: false, requires_approval_stop: false, aborted: false, idle: false });
                 live.usage = Some(TurnUsage::default());
                 live.recovering = false;
+                live.owned = false;
+                live.abort = None;
             }
             Err(error) => {
                 // Drop the socket without flushing: a half-written frame must
@@ -488,22 +522,47 @@ impl Worker {
 
     fn interrupt(&mut self, gen: u64) {
         let Some(live) = self.live.as_mut().filter(|l| l.gen == gen) else { return };
+        if live.turn.is_none() && !live.owned {
+            self.emit(Event::Notice("no reply of ours is running to stop".into()));
+            return;
+        }
+        if live.abort.is_some() {
+            return; // one at a time: its answer is still to come
+        }
+        let rid = live.conn.next_request_id("abort");
         let cmd = json!({
             "type": "abort_message",
-            "request_id": live.conn.next_request_id("abort"),
+            "request_id": rid,
             "runtime": {"agent_id": live.agent_id, "conversation_id": live.conversation_id},
         });
         match live.conn.send(&cmd) {
-            Ok(()) => {
-                if let Some(t) = live.turn.as_mut() {
-                    t.abort_requested = true;
-                }
-            }
+            Ok(()) => live.abort = Some((rid, Instant::now())),
             Err(e) => self.emit(Event::Notice(format!("could not stop the reply: {e}"))),
         }
     }
 
+    /// Settle a turn whose idle status arrived while an abort was pending.
+    fn abort_answered(&mut self, aborted: bool) {
+        let Some(live) = self.live.as_mut() else { return };
+        live.abort = None;
+        let Some(t) = live.turn.as_mut() else { return };
+        t.aborted = aborted;
+        if t.idle {
+            self.idle();
+        }
+    }
+
+    /// SDK handleLoopStatusMessage: the loop is idle, so the turn is over.
+    fn idle(&mut self) {
+        let aborted = self.live.as_ref().and_then(|l| l.turn.as_ref()).is_some_and(|t| t.aborted);
+        self.complete(!aborted, aborted.then(|| "interrupted".into()), None);
+    }
+
     fn pump(&mut self) {
+        if self.live.as_ref().and_then(|l| l.abort.as_ref()).is_some_and(|(_, at)| at.elapsed() > ABORT_ACK_TIMEOUT) {
+            self.emit(Event::Notice("the server did not answer the stop request".into()));
+            self.abort_answered(false);
+        }
         for _ in 0..256 {
             let Some(live) = self.live.as_mut() else { return };
             match live.conn.poll() {
@@ -523,6 +582,7 @@ impl Worker {
         if live.turn.take().is_none() {
             return; // duplicate terminal signal
         }
+        live.abort = None;
         if live.recovery.is_none() {
             live.lease = None; // release after the turn's final cleanup
         }
@@ -569,10 +629,15 @@ impl Worker {
             let Some(status) = m.pointer("/loop_status/status").and_then(Value::as_str).map(str::to_string) else { return };
             self.emit(Event::LoopStatus { gen, status: status.clone() });
             let live = self.live.as_mut().unwrap();
-            match &live.turn {
+            live.busy = loop_busy(&status);
+            match live.turn.as_mut() {
                 None => {
                     if status == "WAITING_ON_INPUT" && live.recovery.is_none() {
                         live.lease = None; // a carried-over turn is over
+                    }
+                    if status == "WAITING_ON_INPUT" {
+                        live.owned = false;
+                        live.abort = None;
                     }
                     // Parked turn from an earlier session: recover once.
                     if status == "WAITING_ON_APPROVAL" && !live.recovering {
@@ -612,11 +677,10 @@ impl Worker {
                 Some(turn) => {
                     // WAITING_ON_APPROVAL: keep waiting for the approval path.
                     if status == "WAITING_ON_INPUT" && turn.evidence {
-                        // SDK handleLoopStatusMessage.
-                        if turn.abort_requested {
-                            self.complete(false, Some("interrupted".into()), None);
+                        if live.abort.is_some() {
+                            turn.idle = true; // the abort's answer says which it was
                         } else {
-                            self.complete(true, None, None);
+                            self.idle();
                         }
                     }
                 }
@@ -625,12 +689,18 @@ impl Worker {
         }
 
         if ty == "abort_message_response" {
+            let rid = m.get("request_id").and_then(Value::as_str);
+            if rid.is_none() || live.abort.as_ref().map(|(r, _)| r.as_str()) != rid {
+                return; // an earlier turn's abort
+            }
             if m.get("success").and_then(Value::as_bool) != Some(true) {
                 let text = error_text(&m, "stop");
                 self.emit(Event::Notice(text));
-            } else if m.get("aborted").and_then(Value::as_bool) == Some(false) {
+            } else if m.get("aborted").and_then(Value::as_bool) != Some(true) {
                 self.emit(Event::Notice("nothing was running to stop".into()));
             }
+            let ok = |k: &str| m.get(k).and_then(Value::as_bool) == Some(true);
+            self.abort_answered(ok("success") && ok("aborted"));
             return;
         }
 
@@ -757,7 +827,17 @@ impl Worker {
             return Err(error_text(&r, "conversation_list"));
         }
         let rows = r.get("conversations").and_then(Value::as_array).cloned().unwrap_or_default();
-        let found = resolve_intent(&rows, &self.cfg.agent_id, &self.registry.members(), &intent, crate::state::now_ms())?;
+        // Other instances' threads are not ours to adopt: neither the ones they
+        // registered since we started, nor one they may be creating right now.
+        let disk = LocalState::load(&self.cfg.state_file);
+        for other in disk.pending_creates.iter().filter(|p| p.id != intent.id && p.title == intent.title) {
+            if matches!(crate::lease::acquire(&self.lock_dir, &other.lease_name()), Err(LeaseError::Held)) {
+                return Err("another porch-chat is creating a thread with the same title".into());
+            }
+        }
+        let mut members = self.registry.members();
+        members.extend(disk.created_conversation_ids);
+        let found = resolve_intent(&rows, &self.cfg.agent_id, &members, &intent, crate::state::now_ms())?;
         if let Some(id) = &found {
             if !self.registry.threads.contains(id) {
                 self.registry.threads.push(id.clone());
@@ -775,7 +855,7 @@ impl Worker {
             return Err("conversation is not in the porch registry".into());
         }
         if self.live.as_ref().is_some_and(|l| l.conversation_id == conversation_id) {
-            if self.live.as_ref().is_some_and(|l| l.turn.is_some()) {
+            if self.live.as_ref().is_some_and(|l| l.turn.is_some() || l.owned) {
                 return Err("a reply is in progress in this conversation".into());
             }
             self.live.take().unwrap().conn.close();
@@ -1054,7 +1134,7 @@ mod tests {
 
     #[test]
     fn uncertain_create_resolution() {
-        let intent = PendingCreate { title: "hello puck".into(), started_at_ms: 1_795_371_526_000 };
+        let intent = PendingCreate { id: "i".into(), title: "hello puck".into(), started_at_ms: 1_795_371_526_000 };
         let now = intent.started_at_ms + 30_000;
         let conv = |id: &str, title: &str, at: &str| json!({"id": id, "agent_id": "a", "summary": title, "created_at": at, "archived": false});
         let ours = conv("local-conv-9", "hello puck", "2026-11-22T18:18:47.000Z");
@@ -1072,6 +1152,233 @@ mod tests {
     }
 }
 
+/// The worker against a scripted loopback server.
+#[cfg(test)]
+mod fake_server {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{mpsc, Arc, Mutex};
+    use tungstenite::{accept, Message};
+
+    #[derive(Default)]
+    struct Script {
+        fail_history: AtomicBool,
+        fail_start: AtomicBool,
+        /// Connections currently subscribed by `runtime_start`.
+        subscribed: AtomicUsize,
+        /// Lowest subscriber count seen after the first subscription.
+        dropped_to_zero: AtomicBool,
+        aborts: Mutex<Vec<String>>,
+        outbox: Mutex<Vec<Value>>,
+    }
+
+    fn serve(tcp: TcpStream, s: Arc<Script>) {
+        let mut ws = accept(tcp).unwrap();
+        ws.get_ref().set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        let mut subscribed = false;
+        loop {
+            if subscribed {
+                for m in s.outbox.lock().unwrap().drain(..) {
+                    let _ = ws.send(Message::text(m.to_string()));
+                }
+            }
+            let m: Value = match ws.read() {
+                Ok(Message::Text(t)) => serde_json::from_str(&t).unwrap(),
+                Ok(Message::Close(_)) => break,
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                Err(_) => break,
+            };
+            let id = m["request_id"].clone();
+            let reply = match m["type"].as_str().unwrap() {
+                "conversation_retrieve" => json!({"type": "conversation_retrieve_response", "request_id": id, "success": true, "conversation": {"agent_id": "agent"}}),
+                "runtime_start" if s.fail_start.load(SeqCst) => json!({"type": "runtime_start_response", "request_id": id, "success": false, "error": "no"}),
+                "runtime_start" => {
+                    subscribed = true;
+                    s.subscribed.fetch_add(1, SeqCst);
+                    json!({"type": "runtime_start_response", "request_id": id, "success": true, "runtime": {"agent_id": "agent", "conversation_id": "conv"}})
+                }
+                "conversation_messages_list" => json!({"type": "conversation_messages_list_response", "request_id": id, "success": !s.fail_history.load(SeqCst), "messages": []}),
+                "abort_message" => {
+                    s.aborts.lock().unwrap().push(id.as_str().unwrap().into());
+                    continue;
+                }
+                _ => continue,
+            };
+            let _ = ws.send(Message::text(reply.to_string()));
+        }
+        if subscribed && s.subscribed.fetch_sub(1, SeqCst) == 1 {
+            s.dropped_to_zero.store(true, SeqCst);
+        }
+    }
+
+    struct Rig {
+        s: Arc<Script>,
+        w: Worker,
+        rx: Receiver<Event>,
+        _cmd: Sender<Cmd>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Rig {
+        fn new(tag: &str) -> Rig {
+            let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-state")).join(format!("fake-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("token"), "t").unwrap();
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let cfg = Config {
+                ws_url: format!("ws://{}/ws", l.local_addr().unwrap()),
+                token_file: dir.join("token"),
+                agent_id: "agent".into(),
+                porch_conversation_id: None,
+                registry_file: dir.join("none"),
+                state_file: dir.join("state.json"),
+                permission_mode: None,
+            };
+            let s = Arc::new(Script::default());
+            let shared = s.clone();
+            std::thread::spawn(move || {
+                for c in l.incoming().flatten() {
+                    let s = shared.clone();
+                    std::thread::spawn(move || serve(c, s));
+                }
+            });
+            let (_cmd, crx) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let reg = Registry { pin: Some("conv".into()), threads: vec![] };
+            let mut r = Rig { s, w: Worker::new(cfg, reg, None, crx, tx), rx, _cmd, dir };
+            r.w.open("conv".into(), 1);
+            assert!(r.events().iter().any(|e| matches!(e, Event::Opened { .. })));
+            r
+        }
+        fn events(&self) -> Vec<Event> {
+            self.rx.try_iter().collect()
+        }
+        fn push(&mut self, body: Value) -> Vec<Event> {
+            let mut m = body;
+            m["runtime"] = json!({"agent_id": "agent", "conversation_id": "conv"});
+            self.s.outbox.lock().unwrap().push(m);
+            self.settle()
+        }
+        /// Pump long enough for scripted frames to land.
+        fn settle(&mut self) -> Vec<Event> {
+            let end = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < end {
+                self.w.pump();
+            }
+            self.events()
+        }
+        fn status(&mut self, st: &str) -> Vec<Event> {
+            self.push(json!({"type": "update_loop_status", "loop_status": {"status": st}}))
+        }
+        /// A turn of ours, streaming.
+        fn turn(&mut self, gen: u64) {
+            self.w.send(gen, "hi".into(), "o".into());
+            self.status("PROCESSING_API_RESPONSE");
+            self.push(json!({"type": "stream_delta", "delta": {"message_type": "assistant_message", "content": "x", "run_id": "r"}}));
+        }
+        fn leased(&self) -> bool {
+            crate::lease::acquire(&self.w.lock_dir, "conv").is_err()
+        }
+        fn abort_reply(&mut self, n: usize, aborted: bool) -> Vec<Event> {
+            let id = self.s.aborts.lock().unwrap()[n].clone();
+            self.push(json!({"type": "abort_message_response", "request_id": id, "success": true, "aborted": aborted}))
+        }
+    }
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn done(ev: &[Event]) -> Option<bool> {
+        ev.iter().find_map(|e| if let Event::TurnDone { success, .. } = e { Some(*success) } else { None })
+    }
+
+    #[test]
+    fn failed_reconnect_keeps_the_turn_and_its_socket() {
+        let mut r = Rig::new("fail");
+        r.turn(1);
+        for (i, at_start) in [(2, true), (3, false)] {
+            r.s.fail_start.store(at_start, SeqCst);
+            r.s.fail_history.store(!at_start, SeqCst);
+            r.w.open("conv".into(), i);
+            assert!(r.events().iter().any(|e| matches!(e, Event::OpenFailed { kept: Some(true), .. })));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!r.s.dropped_to_zero.load(SeqCst), "server lost its last subscriber");
+        assert!(r.leased());
+        let ev = r.status("WAITING_ON_INPUT");
+        assert!(ev.iter().any(|e| matches!(e, Event::TurnDone { gen: 3, success: true, .. })), "{ev:?}");
+        assert!(!r.leased());
+    }
+
+    #[test]
+    fn repeated_reconnects_keep_the_lease_and_the_right_to_stop() {
+        let mut r = Rig::new("repeat");
+        r.turn(1);
+        for gen in 2..=4 {
+            r.w.open("conv".into(), gen);
+            assert!(r.leased(), "lease lost at reconnect {gen}");
+        }
+        assert!(!r.s.dropped_to_zero.load(SeqCst));
+        r.status("PROCESSING_API_RESPONSE");
+        r.w.interrupt(4);
+        r.settle();
+        assert_eq!(r.s.aborts.lock().unwrap().len(), 1);
+        r.status("WAITING_ON_INPUT");
+        assert!(!r.leased());
+        r.w.interrupt(4);
+        r.settle();
+        assert_eq!(r.s.aborts.lock().unwrap().len(), 1, "stopped a turn that is not ours");
+    }
+
+    #[test]
+    fn abort_needs_an_owned_turn() {
+        let mut r = Rig::new("foreign");
+        r.status("PROCESSING_API_RESPONSE");
+        r.w.interrupt(1);
+        r.settle();
+        assert!(r.s.aborts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_an_acknowledged_abort_is_an_interruption() {
+        // Refused, then ordinary idle: an ordinary success.
+        let mut r = Rig::new("refused");
+        r.turn(1);
+        r.w.interrupt(1);
+        r.settle();
+        r.abort_reply(0, false);
+        assert_eq!(done(&r.status("WAITING_ON_INPUT")), Some(true));
+        // Idle first, answer second: the answer decides.
+        for (n, aborted) in [(1, true), (2, false)] {
+            r.turn(1);
+            r.w.interrupt(1);
+            r.settle();
+            assert_eq!(done(&r.status("WAITING_ON_INPUT")), None);
+            assert_eq!(done(&r.abort_reply(n, aborted)), Some(!aborted));
+        }
+        // A late answer to an earlier abort does not touch the next turn.
+        r.turn(1);
+        r.abort_reply(1, true);
+        assert_eq!(done(&r.status("WAITING_ON_INPUT")), Some(true));
+    }
+
+    #[test]
+    fn an_unanswered_abort_does_not_hold_the_turn_forever() {
+        let mut r = Rig::new("unanswered");
+        r.turn(1);
+        r.w.interrupt(1);
+        r.settle();
+        assert_eq!(done(&r.status("WAITING_ON_INPUT")), None);
+        r.w.live.as_mut().unwrap().abort.as_mut().unwrap().1 = Instant::now() - ABORT_ACK_TIMEOUT * 2;
+        assert_eq!(done(&r.settle()), Some(true));
+    }
+}
+
 /// Live checks against the real App Server, each in its own throwaway thread
 /// which is archived afterwards. Run explicitly:
 /// `PORCH_CHAT_STATE=/tmp/x/state.json cargo test live_ -- --ignored --nocapture --test-threads=1`
@@ -1079,7 +1386,6 @@ mod tests {
 mod live {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Instant;
 
     struct Rig {
         tx: Sender<Cmd>,
@@ -1176,6 +1482,57 @@ mod live {
             println!("-- {} {}ch …{:?}", m["message_type"], c.len(), c[cut..].iter().collect::<String>());
         }
         assert!(text.contains("399 400"), "reply lost");
+    }
+
+    /// The whole App, real keys: two Ctrl-R mid-stream, then the reply is
+    /// complete on screen and the next message can be sent.
+    #[test]
+    #[ignore = "live App Server"]
+    fn live_app_reconnects_twice_mid_stream() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut r = Rig::new("porch-chat integration: app reconnect");
+        let reg = Registry { pin: Some(r.id.clone()), threads: vec![] };
+        let mut app = crate::app::App::new(r.tx.clone(), reg, LocalState::default(), None);
+        fn drive(r: &Rig, app: &mut crate::app::App, secs: u64, stop: &mut dyn FnMut(&Event) -> bool) -> bool {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < end {
+                let Ok(e) = r.rx.recv_timeout(Duration::from_millis(100)) else { continue };
+                if let Event::LoopStatus { gen, status } = &e { println!("{:>6.2}s gen {gen} {status}", r.t0.elapsed().as_secs_f64()) }
+                if let Event::OpenFailed { error, .. } = &e { println!("open failed {error}") }
+                let hit = stop(&e);
+                app.on_event(e);
+                if hit { return true }
+            }
+            false
+        }
+        fn text(e: &Event) -> bool {
+            matches!(e, Event::Delta { msg: SdkMsg::Text { kind: crate::transcript::Kind::Assistant, .. }, .. })
+        }
+        app.start_in(&r.id);
+        assert!(drive(&r, &mut app, 60, &mut |e| matches!(e, Event::Opened { .. })));
+        app.submit(LONG);
+        let mut n = 0;
+        assert!(drive(&r, &mut app, 120, &mut |e| { n += text(e) as u32; n > 15 }), "never streamed");
+        for i in 1..=2 {
+            println!("-- {:.2}s Ctrl-R {i}", r.t0.elapsed().as_secs_f64());
+            app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+            assert!(drive(&r, &mut app, 60, &mut |e| matches!(e, Event::Opened { .. })));
+            let mut still = false;
+            assert!(drive(&r, &mut app, 30, &mut |e| { if let Event::LoopStatus { status, .. } = e { still = loop_busy(status); true } else { false } }));
+            println!("-- still running: {still}");
+            assert!(still, "reply ended before reconnect {i}; not a mid-stream test");
+        }
+        assert!(crate::lease::acquire(&crate::lease::lock_dir(&Config::load().unwrap().state_file), &r.id).is_err(), "lease lost");
+        app.submit("must be refused");
+        assert!(!app.replying());
+        assert!(drive(&r, &mut app, 180, &mut |e| matches!(e, Event::History { .. })), "no reload after the turn");
+        let all = format!("{:?}", app.rows());
+        assert!(all.contains("399 400"), "reply lost");
+        println!("-- complete, rows={}", app.rows().len());
+        app.submit("porch-chat integration check: reply with one word, no tools.");
+        let mut ok = false;
+        assert!(drive(&r, &mut app, 120, &mut |e| { if let Event::TurnDone { success, .. } = e { ok = *success; true } else { false } }));
+        assert!(ok);
     }
 
     #[test]

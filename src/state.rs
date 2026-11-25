@@ -53,17 +53,33 @@ pub struct LocalState {
     /// Threads this client created (spike threads); registry members.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created_conversation_ids: Vec<String>,
-    /// A first-send creation that was requested but not yet registered.
+    /// First-send creations requested but not yet registered, one per owner.
     /// Written before `conversation_create` and cleared once the outcome is
-    /// known, so an uncertain create is resolved before another one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_create: Option<PendingCreate>,
+    /// known, so an uncertain create is resolved before another one. The
+    /// owner holds the `lease_name` lock; an unlocked intent was abandoned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_creates: Vec<PendingCreate>,
+    /// The single unowned intent of earlier builds; migrated on load.
+    #[serde(default, skip_serializing)]
+    pending_create: Option<PendingCreate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingCreate {
+    #[serde(default)]
+    pub id: String,
     pub title: String,
     pub started_at_ms: i64,
+}
+
+impl PendingCreate {
+    pub fn new(title: String) -> PendingCreate {
+        PendingCreate { id: crate::app::new_otid(), title, started_at_ms: now_ms() }
+    }
+
+    pub fn lease_name(&self) -> String {
+        format!("create-{}", self.id)
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -100,6 +116,11 @@ impl LocalState {
         let mut s: LocalState = serde_json::from_slice(text).ok()?;
         s.last_conversation_id = s.last_conversation_id.filter(|i| is_id(i));
         s.created_conversation_ids.retain(|i| is_id(i));
+        if let Some(mut old) = s.pending_create.take() {
+            old.id = format!("legacy-{}", old.started_at_ms);
+            s.pending_creates.push(old);
+        }
+        s.pending_creates.retain(|p| is_id(&p.lease_name()));
         Some(s)
     }
 
@@ -119,22 +140,43 @@ impl LocalState {
         Ok(LocalState::default())
     }
 
-    /// Save registry and create intent while preserving the resume target.
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    /// Record a creation before it is requested.
+    pub fn add_intent(path: &Path, intent: &PendingCreate) -> std::io::Result<()> {
+        Self::update(path, |disk| disk.pending_creates.push(intent.clone()))
+    }
+
+    /// Forget one settled creation; other instances' intents stay.
+    pub fn clear_intent(path: &Path, intent_id: &str) -> std::io::Result<()> {
+        Self::update(path, |disk| disk.pending_creates.retain(|p| p.id != intent_id))
+    }
+
+    /// Register a created thread and settle its intent in one write.
+    pub fn register(&mut self, path: &Path, id: &str, intent_id: Option<&str>) -> std::io::Result<()> {
         Self::update(path, |disk| {
-            for id in &self.created_conversation_ids {
-                if !disk.created_conversation_ids.contains(id) {
-                    disk.created_conversation_ids.push(id.clone());
-                }
-            }
-            disk.pending_create = self.pending_create.clone();
-        })
+            disk.add_created(&self.created_conversation_ids);
+            disk.add_created(&[id.to_owned()]);
+            disk.pending_creates.retain(|p| Some(p.id.as_str()) != intent_id);
+        })?;
+        self.add_created(&[id.to_owned()]);
+        Ok(())
     }
 
     pub fn remember_open(&mut self, path: &Path, id: &str) -> std::io::Result<()> {
-        Self::update(path, |disk| disk.last_conversation_id = Some(id.to_owned()))?;
+        Self::update(path, |disk| {
+            disk.add_created(&self.created_conversation_ids);
+            disk.last_conversation_id = Some(id.to_owned());
+        })?;
         self.last_conversation_id = Some(id.to_owned());
         Ok(())
+    }
+
+    /// Created ids only ever accumulate.
+    pub fn add_created(&mut self, ids: &[String]) {
+        for id in ids {
+            if !self.created_conversation_ids.contains(id) {
+                self.created_conversation_ids.push(id.clone());
+            }
+        }
     }
 
     /// Serialize read-modify-write operations and atomically replace the file.
@@ -195,8 +237,7 @@ mod tests {
         let p = dir.join("state.json");
         let mut a = LocalState::load(&p);
         let mut b = LocalState::load(&p);
-        a.created_conversation_ids.push("conv-a".into());
-        a.save(&p).unwrap();
+        a.register(&p, "conv-a", None).unwrap();
         b.remember_open(&p, "pin").unwrap();
         assert_eq!(LocalState::load(&p).created_conversation_ids, vec!["conv-a".to_string()]);
         let _ = fs::remove_dir_all(dir);
@@ -208,7 +249,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("state.json");
         fs::write(&p, "{\"created_conversation_ids\":[\"conv-a\"").unwrap();
-        LocalState::load(&p).save(&p).unwrap();
+        assert!(LocalState::load(&p).created_conversation_ids.is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "a read must not move the file");
+        LocalState::default().remember_open(&p, "pin").unwrap();
         let kept = fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt-"));
         assert!(kept);
         let _ = fs::remove_dir_all(dir);
@@ -222,8 +265,7 @@ mod tests {
         active.remember_open(&path, "conv-a").unwrap();
         let mut stale = LocalState::load(&path);
         active.remember_open(&path, "conv-b").unwrap();
-        stale.created_conversation_ids.push("conv-c".into());
-        stale.save(&path).unwrap();
+        stale.register(&path, "conv-c", None).unwrap();
         assert_eq!(LocalState::load(&path).last_conversation_id.as_deref(), Some("conv-b"));
         active.remember_open(&path, "conv-d").unwrap();
         let disk = LocalState::load(&path);
@@ -242,12 +284,36 @@ mod tests {
     }
 
     #[test]
-    fn pending_create_roundtrip() {
+    fn intents_are_scoped_to_their_owner() {
         let dir = std::env::temp_dir().join(format!("porch-chat-pc-{}", std::process::id()));
         let p = dir.join("state.json");
-        let s = LocalState { pending_create: Some(PendingCreate { title: "hi".into(), started_at_ms: 5 }), ..Default::default() };
-        s.save(&p).unwrap();
-        assert_eq!(LocalState::load(&p).pending_create, s.pending_create);
+        let (a, b) = (PendingCreate::new("same".into()), PendingCreate::new("same".into()));
+        LocalState::add_intent(&p, &a).unwrap();
+        LocalState::add_intent(&p, &b).unwrap();
+        LocalState::default().remember_open(&p, "pin").unwrap();
+        LocalState::clear_intent(&p, &a.id).unwrap();
+        assert_eq!(LocalState::load(&p).pending_creates, vec![b.clone()]);
+        LocalState::default().register(&p, "conv-b", Some(&b.id)).unwrap();
+        let disk = LocalState::load(&p);
+        assert!(disk.pending_creates.is_empty());
+        assert_eq!(disk.created_conversation_ids, ["conv-b"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn earlier_builds_intent_is_migrated() {
+        let s = LocalState::parse(br#"{"last_conversation_id":null,"pending_create":{"title":"hi","started_at_ms":5}}"#).unwrap();
+        assert_eq!(s.pending_creates, vec![PendingCreate { id: "legacy-5".into(), title: "hi".into(), started_at_ms: 5 }]);
+        assert!(!serde_json::to_string(&s).unwrap().contains("pending_create\""));
+    }
+
+    #[test]
+    fn unreadable_state_is_an_error_not_an_overwrite() {
+        let dir = std::env::temp_dir().join(format!("porch-chat-unread-{}", std::process::id()));
+        let p = dir.join("state.json");
+        fs::create_dir_all(&p).unwrap(); // reading a directory fails
+        assert!(LocalState::default().remember_open(&p, "pin").is_err());
+        assert!(p.is_dir());
         let _ = fs::remove_dir_all(dir);
     }
 }
