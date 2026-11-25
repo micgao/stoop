@@ -304,6 +304,7 @@ impl App {
             return;
         }
         self.gen += 1;
+        self.loading_history = false; // outstanding history belongs to the old generation
         if self.current.as_deref() != Some(id.as_str()) {
             // Another thread: its tokens are not this thread's.
             self.turn_usage = None;
@@ -349,7 +350,9 @@ impl App {
                 self.sync_selection();
             }
             Event::Catalog(Err(e)) => {
-                self.conn = Conn::Offline;
+                if !self.can_send {
+                    self.conn = Conn::Offline;
+                }
                 self.note(format!("thread list: {e} — Ctrl-R to retry"), true);
             }
             Event::Opening { gen } if gen == self.gen => self.conn = Conn::Connecting,
@@ -366,7 +369,9 @@ impl App {
                 self.last_total = None;
                 self.acc.rebase(&messages, true);
                 self.attempt_mark = self.acc.len(); // the old mark was for other rows
-                self.reconcile = false;
+                // A turn can finish on the old socket during replacement.
+                // Its events are fenced out, so still reload after replayed idle.
+                self.reconcile = self.reattached;
                 self.can_send = true;
                 let saved = self.state_path.as_deref().map_or(Ok(()), |path| {
                     self.state.remember_open(path, &conversation_id)
@@ -850,7 +855,6 @@ impl App {
             (KeyCode::Char('o'), true) => self.load_older(),
             (KeyCode::Char('n'), true) => self.new_thread(),
             (KeyCode::Char('r'), true) => {
-                let _ = self.tx.send(Cmd::Catalog);
                 if let Some(id) = self.current.clone() {
                     // Also the way out of a turn whose end never arrived. The
                     // replayed loop status re-gates sending if it still runs.
@@ -859,6 +863,7 @@ impl App {
                     self.in_flight = None;
                     self.open(id);
                 }
+                let _ = self.tx.send(Cmd::Catalog);
             }
             (KeyCode::Esc, _) if self.turn_running || self.reattached => {
                 self.note("stopping…", false);
@@ -1657,6 +1662,38 @@ mod audit_tests {
         rx.try_iter().count();
         status(&mut app, "WAITING_ON_INPUT");
         assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::LoadOlder { .. }]));
+    }
+    #[test]
+    fn failed_reconnect_with_kept_socket_replaces_fenced_history_request() {
+        let (mut app, rx) = mk("kept-history");
+        opened(&mut app);
+        app.has_more = true;
+        app.load_older();
+        let old_gen = app.gen;
+        key(&mut app, C::Char('r'), M::CONTROL);
+        rx.try_iter().count();
+        app.on_event(Event::History {
+            gen: old_gen, conversation_id: "pin".into(), limit: 200, result: Ok((vec![], true)),
+        });
+        let gen = app.gen;
+        app.on_event(Event::OpenFailed { gen, error: "replacement failed".into(), kept: Some(false) });
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::LoadOlder { gen: g, limit: 100 }) if g == gen));
+        history(&mut app, Ok((vec![], true)));
+        app.load_older();
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::LoadOlder { gen: g, limit: 200 }) if g == gen));
+    }
+    #[test]
+    fn reconnect_starts_before_catalog_and_reloads_if_turn_finished_during_open() {
+        let (mut app, rx) = mk("finish-during-open");
+        opened(&mut app);
+        app.submit("reply may finish during reconnect");
+        rx.try_iter().count();
+        key(&mut app, C::Char('r'), M::CONTROL);
+        let gen = app.gen;
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::Open { gen: g, .. }, Cmd::Catalog] if *g == gen));
+        app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: vec![], has_more: false });
+        status(&mut app, "WAITING_ON_INPUT"); // no busy replay: the prior turn already finished
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::LoadOlder { gen: g, .. }) if g == gen));
     }
     #[test]
     fn failed_reconnect_goes_back_to_the_kept_connection() {

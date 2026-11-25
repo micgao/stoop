@@ -3,6 +3,7 @@
 //! time; management reads use a short-lived socket, closed after use.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -189,7 +190,7 @@ pub struct Worker {
     cfg: Config,
     registry: Registry,
     permission_mode: Option<String>,
-    approvals: Approvals,
+    approvals: Arc<Mutex<Approvals>>,
     pub trace: bool,
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
@@ -200,7 +201,7 @@ pub struct Worker {
 impl Worker {
     pub fn new(cfg: Config, registry: Registry, permission_mode: Option<String>, rx: Receiver<Cmd>, tx: Sender<Event>) -> Self {
         let lock_dir = crate::lease::lock_dir(&cfg.state_file);
-        Worker { cfg, registry, permission_mode, approvals: Approvals::default(), trace: false, rx, tx, live: None, lock_dir }
+        Worker { cfg, registry, permission_mode, approvals: Arc::default(), trace: false, rx, tx, live: None, lock_dir }
     }
 
     fn emit(&self, e: Event) {
@@ -208,9 +209,28 @@ impl Worker {
     }
 
     fn connect(&self, label: &str) -> Result<Conn, String> {
+        Self::connect_to(&self.cfg, label)
+    }
+
+    fn connect_to(cfg: &Config, label: &str) -> Result<Conn, String> {
         // Read the token on every connect; never keep it outside the transport.
-        let token = config::read_token(&self.cfg.token_file)?;
-        Conn::connect(&self.cfg.ws_url, &token, label)
+        let token = config::read_token(&cfg.token_file)?;
+        Conn::connect(&cfg.ws_url, &token, label)
+    }
+
+    /// Independent socket I/O must leave the subscribed socket able to answer
+    /// pings and process turn events. The worker still owns the live socket.
+    fn while_servicing_live<T: Send>(&mut self, task: impl FnOnce() -> T + Send) -> T {
+        if self.live.is_none() {
+            return task();
+        }
+        std::thread::scope(|scope| {
+            let request = scope.spawn(task);
+            while self.live.is_some() && !request.is_finished() {
+                self.pump();
+            }
+            request.join().expect("App Server request thread panicked")
+        })
     }
 
     fn approval_notice(&self, h: &Handled) {
@@ -278,13 +298,19 @@ impl Worker {
     /// Rust (the server ignores `archive_status`), restricted to registry
     /// members. Members missing from the page are retrieved one by one.
     fn catalog(&mut self) -> Result<Vec<Thread>, String> {
-        let mut conn = self.connect("catalog")?;
+        let cfg = self.cfg.clone();
+        let registry = self.registry.clone();
+        self.while_servicing_live(|| Self::fetch_catalog(&cfg, &registry))
+    }
+
+    fn fetch_catalog(cfg: &Config, registry: &Registry) -> Result<Vec<Thread>, String> {
+        let mut conn = Self::connect_to(cfg, "catalog")?;
         let mut drop_sink = |_m: Value| -> Option<Value> { None };
         let result = (|| {
             let resp = conn.request(
                 "conversation_list",
                 json!({"query": {
-                    "agent_id": self.cfg.agent_id,
+                    "agent_id": cfg.agent_id,
                     "limit": CATALOG_LIMIT,
                     "order": "desc",
                     "order_by": "last_message_at",
@@ -297,7 +323,7 @@ impl Worker {
                 return Err(error_text(&resp, "conversation_list"));
             }
             let mut rows: Vec<Value> = resp.get("conversations").and_then(Value::as_array).cloned().unwrap_or_default();
-            let members = self.registry.members();
+            let members = registry.members();
             for id in &members {
                 if !rows.iter().any(|c| c.get("id").and_then(Value::as_str) == Some(id)) {
                     let r = conn.request("conversation_retrieve", json!({"conversation_id": id}), "conversation_retrieve_response", &mut drop_sink)?;
@@ -306,11 +332,11 @@ impl Worker {
                     }
                 }
             }
-            let pin = self.registry.pin.clone();
+            let pin = registry.pin.clone();
             let mut threads: Vec<Thread> = rows
                 .iter()
                 .filter(|c| c.get("archived").and_then(Value::as_bool) != Some(true))
-                .filter(|c| c.get("agent_id").and_then(Value::as_str) == Some(self.cfg.agent_id.as_str()))
+                .filter(|c| c.get("agent_id").and_then(Value::as_str) == Some(cfg.agent_id.as_str()))
                 .filter_map(|c| {
                     let id = c.get("id")?.as_str()?.to_string();
                     if !members.contains(&id) {
@@ -343,29 +369,26 @@ impl Worker {
         // subscriber otherwise (letta-code cleanupListenerConnection). So a
         // reconnect to the same thread keeps the old socket until the new one
         // has subscribed (runtime_start).
-        let mut old = self.live.take();
-        if old.as_ref().is_some_and(|o| o.conversation_id != conversation_id) {
-            if let Some(o) = old.take() {
-                o.conn.close();
-            }
+        if self.live.as_ref().is_some_and(|o| o.conversation_id != conversation_id) {
+            self.live.take().unwrap().conn.close();
         }
         self.emit(Event::Opening { gen });
         if !self.registry.members().contains(&conversation_id) {
-            self.open_failed(gen, old, "conversation is not in the porch registry".into());
+            self.open_failed(gen, "conversation is not in the porch registry".into());
             return;
         }
         let mut buffered: Vec<Value> = Vec::new();
         let mut handled: Vec<Handled> = Vec::new();
-        let mut approvals = std::mem::take(&mut self.approvals);
-        let agent_scope = self.cfg.agent_id.clone();
+        let approvals = Arc::clone(&self.approvals);
+        let cfg = self.cfg.clone();
         let mode = self.permission_mode.clone();
-        let result = (|| -> Result<(Conn, Value, Value), String> {
-            let mut conn = self.connect("session")?;
+        let result = self.while_servicing_live(|| -> Result<(Conn, Value, Value), String> {
+            let mut conn = Self::connect_to(&cfg, "session")?;
             // The control handler is live from the first frame: approvals that
             // arrive during retrieve / runtime_start / history are answered at
             // once, not after the history page.
             let mut sink = |m: Value| -> Option<Value> {
-                if let Some(h) = approvals.handle(&m, (&agent_scope, &conversation_id), mode.as_deref()) {
+                if let Some(h) = approvals.lock().unwrap().handle(&m, (&cfg.agent_id, &conversation_id), mode.as_deref()) {
                     let reply = h.response.clone();
                     handled.push(h);
                     return Some(reply);
@@ -376,7 +399,7 @@ impl Worker {
             let r = conn.request("conversation_retrieve", json!({"conversation_id": conversation_id}), "conversation_retrieve_response", &mut sink)?;
             let conv = ensure(&r, "conversation", "conversation_retrieve")?;
             let agent_id = conv.get("agent_id").and_then(Value::as_str).unwrap_or("");
-            if agent_id != self.cfg.agent_id {
+            if agent_id != cfg.agent_id {
                 return Err("conversation belongs to a different agent".into());
             }
             if conv.get("archived").and_then(Value::as_bool) == Some(true) {
@@ -389,7 +412,7 @@ impl Worker {
                 "recover_approvals": false,
                 "force_device_status": true,
             });
-            if let Some(mode) = &self.permission_mode {
+            if let Some(mode) = &mode {
                 start["mode"] = json!(mode);
             }
             let rs = conn.request("runtime_start", start, "runtime_start_response", &mut sink)?;
@@ -413,24 +436,24 @@ impl Worker {
                 return Err(error_text(&page, "conversation_messages_list"));
             }
             Ok((conn, rs, page))
-        })();
-        self.approvals = approvals;
+        });
         for h in &handled {
             self.approval_notice(h);
         }
         // A turn still running keeps this copy's send lease across the swap;
         // it is released when the server reports the thread idle.
         match result {
-            Err(error) => self.open_failed(gen, old, error),
+            Err(error) => self.open_failed(gen, error),
             Ok((conn, rs, page)) => {
                 // Carry ownership through any number of reconnects: after the
                 // first one there is no `turn` left to infer it from.
-                let (mut lease, mut owned) = (None, false);
-                if let Some(mut o) = old.take() {
-                    lease = o.lease.take();
-                    owned = o.owned || o.turn.is_some();
-                    o.conn.close();
-                }
+                let (lease, owned, busy) = match self.live.take() {
+                    Some(old) => {
+                        old.conn.close();
+                        (old.lease, old.owned || old.turn.is_some(), old.busy)
+                    }
+                    None => (None, false, false),
+                };
                 let agent = rs.get("agent");
                 let model = agent.and_then(|a| a.get("model")).and_then(Value::as_str).map(str::to_string);
                 let context_window = agent.and_then(|a| {
@@ -451,7 +474,7 @@ impl Worker {
                     recovering: false,
                     lease,
                     owned,
-                    busy: false,
+                    busy,
                     abort: None,
                 });
                 self.emit(Event::Opened { gen, conversation_id, model, context_window, messages, has_more });
@@ -464,9 +487,11 @@ impl Worker {
 
     /// A failed reconnect must not cost the running turn: the old socket may be
     /// its last subscriber, so it stays, answering to the new generation.
-    fn open_failed(&mut self, gen: u64, old: Option<Live>, error: String) {
-        let kept = old.as_ref().map(|o| o.turn.is_some() || o.busy);
-        self.live = old.map(|o| Live { gen, ..o });
+    fn open_failed(&mut self, gen: u64, error: String) {
+        let kept = self.live.as_mut().map(|old| {
+            old.gen = gen;
+            old.turn.is_some() || old.owned || old.busy
+        });
         self.emit(Event::OpenFailed { gen, error, kept });
     }
 
@@ -477,7 +502,7 @@ impl Worker {
             self.emit(Event::SendFailed { gen, error: "no live session for this thread".into() });
             return;
         };
-        if live.turn.is_some() {
+        if live.turn.is_some() || live.owned || live.busy {
             self.emit(Event::SendFailed { gen, error: "a reply is already in progress".into() });
             return;
         }
@@ -600,7 +625,7 @@ impl Worker {
 
         if ty == "control_request" {
             let scope = (live.agent_id.clone(), live.conversation_id.clone());
-            let Some(h) = self.approvals.handle(&m, (&scope.0, &scope.1), self.permission_mode.as_deref()) else { return };
+            let Some(h) = self.approvals.lock().unwrap().handle(&m, (&scope.0, &scope.1), self.permission_mode.as_deref()) else { return };
             let live = self.live.as_mut().unwrap();
             if let Err(e) = live.conn.send(&h.response) {
                 self.emit(Event::Notice(format!("approval send failed: {e}")));
@@ -668,7 +693,9 @@ impl Worker {
                             }
                             Err(e) => {
                                 live.recovering = false; // a later park may retry
-                                live.lease = None;
+                                if !live.owned {
+                                    live.lease = None;
+                                }
                                 self.emit(Event::Notice(format!("approval recovery failed: {e}")));
                             }
                         }
@@ -710,7 +737,7 @@ impl Worker {
                 return; // not our recovery request
             }
             live.recovery = None;
-            if live.turn.is_none() {
+            if live.turn.is_none() && !live.owned {
                 live.lease = None;
             }
             if m.get("success").and_then(Value::as_bool) != Some(true) {
@@ -969,7 +996,7 @@ impl Worker {
             let scope = (live.agent_id.clone(), live.conversation_id.clone());
             let mode = permission_mode.clone();
             let mut sink = |m: Value| -> Option<Value> {
-                if let Some(h) = approvals.handle(&m, (&scope.0, &scope.1), mode.as_deref()) {
+                if let Some(h) = approvals.lock().unwrap().handle(&m, (&scope.0, &scope.1), mode.as_deref()) {
                     let reply = h.response.clone();
                     handled.push(h);
                     return Some(reply);
@@ -1165,6 +1192,8 @@ mod fake_server {
     struct Script {
         fail_history: AtomicBool,
         fail_start: AtomicBool,
+        watchdog: AtomicBool,
+        pongs: AtomicUsize,
         /// Connections currently subscribed by `runtime_start`.
         subscribed: AtomicUsize,
         /// Lowest subscriber count seen after the first subscription.
@@ -1174,18 +1203,48 @@ mod fake_server {
         rows: Mutex<Vec<Value>>,
     }
 
+    impl Script {
+        // Hold the new request open while the original subscriber answers
+        // three pings, or until the watchdog disconnects it.
+        fn wait_for_heartbeat(&self) {
+            if self.watchdog.load(SeqCst) {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while self.pongs.load(SeqCst) < 3 && !self.dropped_to_zero.load(SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
     fn serve(tcp: TcpStream, s: Arc<Script>) {
         let mut ws = accept(tcp).unwrap();
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(5))).unwrap();
         let mut subscribed = false;
+        let mut ping_at = None;
         loop {
             if subscribed {
+                if s.watchdog.load(SeqCst) && s.pongs.load(SeqCst) < 3 {
+                    match ping_at {
+                        Some(at) if Instant::now() >= at => break,
+                        None => {
+                            if ws.send(Message::Ping(b"heartbeat".to_vec())).is_err() {
+                                break;
+                            }
+                            ping_at = Some(Instant::now() + Duration::from_millis(350));
+                        }
+                        _ => {}
+                    }
+                }
                 for m in s.outbox.lock().unwrap().drain(..) {
                     let _ = ws.send(Message::text(m.to_string()));
                 }
             }
             let m: Value = match ws.read() {
                 Ok(Message::Text(t)) => serde_json::from_str(&t).unwrap(),
+                Ok(Message::Pong(payload)) if payload.as_slice() == b"heartbeat" && ping_at.take().is_some() => {
+                    s.pongs.fetch_add(1, SeqCst);
+                    continue;
+                }
                 Ok(Message::Close(_)) => break,
                 Ok(_) => continue,
                 Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
@@ -1194,14 +1253,20 @@ mod fake_server {
             let id = m["request_id"].clone();
             let reply = match m["type"].as_str().unwrap() {
                 "conversation_retrieve" => json!({"type": "conversation_retrieve_response", "request_id": id, "success": true, "conversation": {"agent_id": "agent"}}),
-                "runtime_start" if s.fail_start.load(SeqCst) => json!({"type": "runtime_start_response", "request_id": id, "success": false, "error": "no"}),
+                "runtime_start" if s.fail_start.load(SeqCst) => {
+                    s.wait_for_heartbeat();
+                    json!({"type": "runtime_start_response", "request_id": id, "success": false, "error": "no"})
+                }
                 "runtime_start" => {
                     subscribed = true;
                     s.subscribed.fetch_add(1, SeqCst);
                     json!({"type": "runtime_start_response", "request_id": id, "success": true, "runtime": {"agent_id": "agent", "conversation_id": "conv"}})
                 }
                 "conversation_messages_list" => json!({"type": "conversation_messages_list_response", "request_id": id, "success": !s.fail_history.load(SeqCst), "messages": []}),
-                "conversation_list" => json!({"type": "conversation_list_response", "request_id": id, "success": true, "conversations": s.rows.lock().unwrap().clone()}),
+                "conversation_list" => {
+                    s.wait_for_heartbeat();
+                    json!({"type": "conversation_list_response", "request_id": id, "success": true, "conversations": s.rows.lock().unwrap().clone()})
+                }
                 "abort_message" => {
                     s.aborts.lock().unwrap().push(id.as_str().unwrap().into());
                     continue;
@@ -1314,6 +1379,45 @@ mod fake_server {
         assert!(r.leased());
         let ev = r.status("WAITING_ON_INPUT");
         assert!(ev.iter().any(|e| matches!(e, Event::TurnDone { gen: 3, success: true, .. })), "{ev:?}");
+        assert!(!r.leased());
+    }
+
+    #[test]
+    fn slow_failed_reconnect_services_old_socket_watchdog() {
+        let mut r = Rig::new("reconnect-watchdog");
+        r.turn(1);
+        r.s.fail_start.store(true, SeqCst);
+        r.s.watchdog.store(true, SeqCst);
+        r.w.open("conv".into(), 2);
+        assert_eq!(r.s.pongs.load(SeqCst), 3);
+        assert!(!r.s.dropped_to_zero.load(SeqCst));
+        assert!(r.events().iter().any(|e| matches!(e, Event::OpenFailed { gen: 2, kept: Some(true), .. })));
+        assert!(r.leased());
+        let ev = r.status("WAITING_ON_INPUT");
+        assert!(ev.iter().any(|e| matches!(e, Event::TurnDone { gen: 2, success: true, .. })));
+    }
+
+    #[test]
+    fn slow_catalog_refresh_services_live_socket_watchdog() {
+        let mut r = Rig::new("catalog-watchdog");
+        r.turn(1);
+        r.s.watchdog.store(true, SeqCst);
+        r.w.catalog().unwrap();
+        assert_eq!(r.s.pongs.load(SeqCst), 3);
+        assert!(!r.s.dropped_to_zero.load(SeqCst));
+        assert!(r.leased());
+    }
+
+    #[test]
+    fn reattached_turn_keeps_lease_after_approval_sync() {
+        let mut r = Rig::new("reattach-sync");
+        r.turn(1);
+        r.w.open("conv".into(), 2);
+        r.status("WAITING_ON_APPROVAL");
+        let rid = r.w.live.as_ref().unwrap().recovery.clone().unwrap();
+        r.push(json!({"type": "sync_response", "request_id": rid, "success": true}));
+        assert!(r.leased(), "approval acknowledgement released the reattached turn's lease");
+        r.status("WAITING_ON_INPUT");
         assert!(!r.leased());
     }
 
