@@ -172,12 +172,16 @@ pub struct Worker {
     tx: Sender<Event>,
     live: Option<Live>,
     lock_dir: std::path::PathBuf,
+    /// Ids the last catalog listed (bound agent, unarchived). Kept apart
+    /// from the registry so uncertain-create resolution, which excludes
+    /// registry members, is unaffected by a catalog refresh.
+    listed: Vec<String>,
 }
 
 impl Worker {
     pub fn new(cfg: Config, registry: Registry, permission_mode: Option<String>, rx: Receiver<Cmd>, tx: Sender<Event>) -> Self {
         let lock_dir = crate::lease::lock_dir(&cfg.state_file);
-        Worker { cfg, registry, permission_mode, approvals: Approvals::default(), trace: false, rx, tx, live: None, lock_dir }
+        Worker { cfg, registry, permission_mode, approvals: Approvals::default(), trace: false, rx, tx, live: None, lock_dir, listed: Vec::new() }
     }
 
     fn emit(&self, e: Event) {
@@ -188,6 +192,12 @@ impl Worker {
         // Read the token on every connect; never keep it outside the transport.
         let token = config::read_token(&self.cfg.token_file)?;
         Conn::connect(&self.cfg.ws_url, &token, label)
+    }
+
+    /// Open, rename, and archive targets: registry members (pin, threads this
+    /// client created) or a thread the last catalog listed.
+    fn is_member(&self, id: &str) -> bool {
+        self.registry.members().iter().chain(&self.listed).any(|m| m == id)
     }
 
     fn approval_notice(&self, h: &Handled) {
@@ -250,31 +260,18 @@ impl Worker {
         }
     }
 
-    /// Thread catalog: the agent's conversations, archived rows filtered in
-    /// Rust (the server ignores `archive_status`), restricted to registry
-    /// members. Members missing from the page are retrieved one by one.
+    /// Thread catalog: every unarchived conversation of the bound agent,
+    /// paged and filtered in Rust (the server ignores `archive_status`).
+    /// Registry members (the pin, threads this client created) missing from
+    /// the pages are retrieved one by one. Listed ids are remembered so open,
+    /// rename, and archive accept what the list shows; open still re-validates
+    /// agent and archive state on retrieve.
     fn catalog(&mut self) -> Result<Vec<Thread>, String> {
         let mut conn = self.connect("catalog")?;
         let mut drop_sink = |_m: Value| -> Option<Value> { None };
         let result = (|| {
-            let resp = conn.request(
-                "conversation_list",
-                json!({"query": {
-                    "agent_id": self.cfg.agent_id,
-                    "limit": CATALOG_LIMIT,
-                    "order": "desc",
-                    "order_by": "last_message_at",
-                    "archive_status": "unarchived",
-                }}),
-                "conversation_list_response",
-                &mut drop_sink,
-            )?;
-            if resp.get("success").and_then(Value::as_bool) != Some(true) {
-                return Err(error_text(&resp, "conversation_list"));
-            }
-            let mut rows: Vec<Value> = resp.get("conversations").and_then(Value::as_array).cloned().unwrap_or_default();
-            let members = self.registry.members();
-            for id in &members {
+            let (mut rows, _pages) = list_agent_catalog(&mut conn, &self.cfg.agent_id, &mut drop_sink)?;
+            for id in &self.registry.members() {
                 if !rows.iter().any(|c| c.get("id").and_then(Value::as_str) == Some(id)) {
                     let r = conn.request("conversation_retrieve", json!({"conversation_id": id}), "conversation_retrieve_response", &mut drop_sink)?;
                     if let Ok(c) = ensure(&r, "conversation", "conversation_retrieve") {
@@ -282,29 +279,9 @@ impl Worker {
                     }
                 }
             }
-            let pin = self.registry.pin.clone();
-            let mut threads: Vec<Thread> = rows
-                .iter()
-                .filter(|c| c.get("archived").and_then(Value::as_bool) != Some(true))
-                .filter(|c| c.get("agent_id").and_then(Value::as_str) == Some(self.cfg.agent_id.as_str()))
-                .filter_map(|c| {
-                    let id = c.get("id")?.as_str()?.to_string();
-                    if !members.contains(&id) {
-                        return None;
-                    }
-                    let summary = c.get("summary").and_then(Value::as_str).unwrap_or("");
-                    let title = crate::transcript::strip_injected(summary).split_whitespace().collect::<Vec<_>>().join(" ");
-                    let title = if title.is_empty() { id.clone() } else { title.chars().take(80).collect() };
-                    Some(Thread {
-                        pinned: pin.as_deref() == Some(id.as_str()),
-                        id,
-                        title,
-                        last_message_at: c.get("last_message_at").and_then(Value::as_str).map(str::to_string),
-                    })
-                })
-                .collect();
-            threads.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.last_message_at.cmp(&a.last_message_at)));
-            Ok(threads)
+            let rows = filter_catalog_rows(&rows, &self.cfg.agent_id);
+            self.listed = rows.iter().filter_map(|c| c.get("id").and_then(Value::as_str)).map(str::to_string).collect();
+            Ok(catalog_threads(&rows, self.registry.pin.as_deref()))
         })();
         conn.close();
         result
@@ -318,8 +295,8 @@ impl Worker {
             old.conn.close();
         }
         self.emit(Event::Opening { gen });
-        if !self.registry.members().contains(&conversation_id) {
-            self.emit(Event::OpenFailed { gen, error: "conversation is not in the porch registry".into() });
+        if !self.is_member(&conversation_id) {
+            self.emit(Event::OpenFailed { gen, error: "conversation is not in the porch catalog".into() });
             return;
         }
         let mut buffered: Vec<Value> = Vec::new();
@@ -709,8 +686,8 @@ impl Worker {
         if self.registry.pin.as_deref() == Some(conversation_id.as_str()) {
             return Err("the porch pin cannot be archived".into());
         }
-        if !self.registry.members().contains(&conversation_id) {
-            return Err("conversation is not in the porch registry".into());
+        if !self.is_member(&conversation_id) {
+            return Err("conversation is not in the porch catalog".into());
         }
         if self.live.as_ref().is_some_and(|l| l.conversation_id == conversation_id) {
             if self.live.as_ref().is_some_and(|l| l.turn.is_some()) {
@@ -772,6 +749,103 @@ pub fn resolve_intent(rows: &[Value], agent_id: &str, members: &[String], intent
     }
 }
 
+/// Catalog paging bound: at most this many `conversation_list` pages.
+const CATALOG_MAX_PAGES: usize = 10;
+
+/// The catalog filter, applied in Rust because the deployed App Server
+/// ignores `archive_status`: keep rows for `agent_id` that are not archived
+/// and carry a valid id, first occurrence wins. Order is preserved.
+pub fn filter_catalog_rows(rows: &[Value], agent_id: &str) -> Vec<Value> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for c in rows {
+        let Some(id) = c.get("id").and_then(Value::as_str).filter(|i| config::is_id(i)) else { continue };
+        if c.get("archived").and_then(Value::as_bool) == Some(true)
+            || c.get("agent_id").and_then(Value::as_str) != Some(agent_id)
+            || seen.contains(&id)
+        {
+            continue;
+        }
+        seen.push(id);
+        out.push(c.clone());
+    }
+    out
+}
+
+/// Every unarchived conversation of the bound agent, newest activity first.
+/// Returns the filtered rows and the number of pages fetched.
+pub fn list_agent_catalog(conn: &mut Conn, agent_id: &str, sink: &mut dyn FnMut(Value) -> Option<Value>) -> Result<(Vec<Value>, usize), String> {
+    let (rows, pages) = page_catalog(|after| {
+        let mut query = json!({
+            "agent_id": agent_id,
+            "limit": CATALOG_LIMIT,
+            "order": "desc",
+            "order_by": "last_message_at",
+            "archive_status": "unarchived",
+        });
+        if let Some(a) = after {
+            query["after"] = json!(a);
+        }
+        let resp = conn.request("conversation_list", json!({"query": query}), "conversation_list_response", sink)?;
+        if resp.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(error_text(&resp, "conversation_list"));
+        }
+        Ok(resp.get("conversations").and_then(Value::as_array).cloned().unwrap_or_default())
+    })?;
+    Ok((filter_catalog_rows(&rows, agent_id), pages))
+}
+
+/// The paging loop behind `list_agent_catalog`, over any page source.
+/// Pages with `after` (the last id of the previous page) because the server
+/// returns archived rows inside each page (42 of the first 100 live), which
+/// crowded active threads out of a single page. Stops on a short page, a
+/// page that adds no new id (a server that ignores `after`), or
+/// `CATALOG_MAX_PAGES`. Rows are deduplicated by id, unfiltered.
+pub fn page_catalog(mut fetch: impl FnMut(Option<&str>) -> Result<Vec<Value>, String>) -> Result<(Vec<Value>, usize), String> {
+    let mut all: Vec<Value> = Vec::new();
+    let mut after: Option<String> = None;
+    let mut pages = 0;
+    while pages < CATALOG_MAX_PAGES {
+        let page = fetch(after.as_deref())?;
+        pages += 1;
+        let before = all.len();
+        for c in &page {
+            let id = c.get("id").and_then(Value::as_str);
+            if !all.iter().any(|a| a.get("id").and_then(Value::as_str) == id) {
+                all.push(c.clone());
+            }
+        }
+        let last = page.last().and_then(|c| c.get("id")).and_then(Value::as_str).map(str::to_string);
+        if (page.len() as u64) < CATALOG_LIMIT || all.len() == before || last.is_none() {
+            break;
+        }
+        after = last;
+    }
+    Ok((all, pages))
+}
+
+/// Filtered catalog rows to sidebar threads: pin first, then newest
+/// activity; titles stripped of injected tags and capped at 80 chars.
+pub fn catalog_threads(rows: &[Value], pin: Option<&str>) -> Vec<Thread> {
+    let mut threads: Vec<Thread> = rows
+        .iter()
+        .filter_map(|c| {
+            let id = c.get("id")?.as_str()?.to_string();
+            let summary = c.get("summary").and_then(Value::as_str).unwrap_or("");
+            let title = crate::transcript::strip_injected(summary).split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = if title.is_empty() { id.clone() } else { title.chars().take(80).collect() };
+            Some(Thread {
+                pinned: pin == Some(id.as_str()),
+                id,
+                title,
+                last_message_at: c.get("last_message_at").and_then(Value::as_str).map(str::to_string),
+            })
+        })
+        .collect();
+    threads.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.last_message_at.cmp(&a.last_message_at)));
+    threads
+}
+
 pub const HISTORY_CAP: u64 = 1000;
 
 /// Web parity (`historyLimit`): one larger page per Load Older, 100 more
@@ -790,8 +864,8 @@ pub fn clean_summary(raw: &str) -> Option<String> {
 impl Worker {
     /// `conversation_update` with `body:{summary}` for a registry member.
     fn rename(&mut self, conversation_id: String, summary: String) -> Result<(String, String), String> {
-        if !self.registry.members().contains(&conversation_id) {
-            return Err("conversation is not in the porch registry".into());
+        if !self.is_member(&conversation_id) {
+            return Err("conversation is not in the porch catalog".into());
         }
         let summary = clean_summary(&summary).ok_or("a title is required")?;
         let mut conn = self.connect("rename")?;
@@ -1007,5 +1081,73 @@ mod tests {
         // Two candidates in the window: refuse.
         let twin = conv("local-conv-10", "hello puck", "2026-11-22T18:18:48.000Z");
         assert!(resolve_intent(&[ours, twin], "a", &[], &intent, now).is_err());
+    }
+
+    fn row(id: &str, agent: &str, archived: bool, at: Option<&str>) -> Value {
+        json!({"id": id, "agent_id": agent, "archived": archived, "summary": format!("t {id}"), "last_message_at": at})
+    }
+
+    #[test]
+    fn catalog_lists_every_unarchived_agent_thread_not_only_the_registry() {
+        // The adoption repro: registry is just the pin (local-conv-361), and
+        // the active thread local-conv-430 was never registered.
+        let rows = vec![
+            row("local-conv-430", "a", false, Some("2026-11-26T22:44:36.746Z")),
+            row("local-conv-429", "a", true, Some("2026-11-26T22:00:00.000Z")),
+            row("local-conv-426", "a", false, Some("2026-11-26T16:37:51.404Z")),
+            row("local-conv-361", "a", false, Some("2026-11-25T01:50:51.032Z")),
+            row("local-conv-999", "other-agent", false, Some("2026-11-26T23:00:00.000Z")),
+            row("local-conv-402", "a", false, None),
+            row("local-conv-430", "a", false, Some("2026-11-26T22:44:36.746Z")),
+            json!({"id": "bad id!", "agent_id": "a", "archived": false}),
+            json!({"agent_id": "a", "archived": false}),
+        ];
+        let kept = filter_catalog_rows(&rows, "a");
+        let ids: Vec<&str> = kept.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["local-conv-430", "local-conv-426", "local-conv-361", "local-conv-402"]);
+        let threads = catalog_threads(&kept, Some("local-conv-361"));
+        let order: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+        // Pin first, then newest activity, never-messaged threads last.
+        assert_eq!(order, vec!["local-conv-361", "local-conv-430", "local-conv-426", "local-conv-402"]);
+        assert!(threads[0].pinned && !threads[1].pinned);
+        assert_eq!(threads[1].title, "t local-conv-430");
+    }
+
+    #[test]
+    fn catalog_pages_past_archived_rows() {
+        // Page 1 is full (CATALOG_LIMIT rows), mostly archived; the thread we
+        // need is on page 2, reached with `after` = page 1's last id.
+        let n = CATALOG_LIMIT as usize;
+        let page1: Vec<Value> = (0..n).map(|i| row(&format!("local-conv-{}", 1000 + i), "a", i % 2 == 0, None)).collect();
+        let page2 = vec![row("local-conv-430", "a", false, None)];
+        let mut seen_after: Vec<Option<String>> = Vec::new();
+        let (rows, pages) = page_catalog(|after| {
+            seen_after.push(after.map(str::to_string));
+            Ok(if after.is_none() { page1.clone() } else { page2.clone() })
+        })
+        .unwrap();
+        assert_eq!(pages, 2);
+        assert_eq!(seen_after, vec![None, Some(format!("local-conv-{}", 1000 + n - 1))]);
+        let kept = filter_catalog_rows(&rows, "a");
+        assert_eq!(kept.len(), n / 2 + 1);
+        assert!(kept.iter().any(|c| c["id"] == "local-conv-430"));
+    }
+
+    #[test]
+    fn catalog_paging_stops_when_the_server_ignores_after() {
+        let n = CATALOG_LIMIT as usize;
+        let page: Vec<Value> = (0..n).map(|i| row(&format!("local-conv-{i}"), "a", false, None)).collect();
+        let (rows, pages) = page_catalog(|_| Ok(page.clone())).unwrap();
+        assert_eq!((rows.len(), pages), (n, 2), "same page twice adds nothing: stop");
+        // A full page every time with fresh ids is still bounded.
+        let mut k = 0;
+        let (_, pages) = page_catalog(|_| {
+            k += 1;
+            Ok((0..n).map(|i| row(&format!("local-conv-{k}-{i}"), "a", false, None)).collect())
+        })
+        .unwrap();
+        assert_eq!(pages, CATALOG_MAX_PAGES);
+        // Errors propagate.
+        assert!(page_catalog(|_| Err("conversation_list: boom".into())).is_err());
     }
 }

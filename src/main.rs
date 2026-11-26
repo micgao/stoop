@@ -38,6 +38,9 @@ fn main() {
     if args.iter().any(|a| a == "--probe") {
         std::process::exit(probe(&cfg));
     }
+    if args.iter().any(|a| a == "--list") {
+        std::process::exit(list(&cfg));
+    }
     if let Some(i) = args.iter().position(|a| a == "--lease-probe") {
         // Cross-instance lease check: exit 0 if free (taken and released), 3 if held.
         let id = args.get(i + 1).cloned().unwrap_or_default();
@@ -122,6 +125,38 @@ fn main() {
     }
 }
 
+/// Read-only catalog check through the real Worker path: the thread list the
+/// sidebar would show (ids, pin mark, last activity; no titles or content).
+fn list(cfg: &config::Config) -> i32 {
+    let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
+    registry.threads.extend(state::LocalState::load(&cfg.state_file).created_conversation_ids);
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let worker = worker::Worker::new(cfg.clone(), registry, None, cmd_rx, ev_tx);
+    let handle = std::thread::spawn(move || worker.run());
+    let _ = cmd_tx.send(worker::Cmd::Catalog);
+    let code = match ev_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(worker::Event::Catalog(Ok(threads))) => {
+            println!("threads={}", threads.len());
+            for t in &threads {
+                println!("{} {} {}", if t.pinned { "pin" } else { "   " }, t.id, t.last_message_at.as_deref().unwrap_or("-"));
+            }
+            0
+        }
+        Ok(worker::Event::Catalog(Err(e))) => {
+            eprintln!("list failed: {e}");
+            1
+        }
+        Ok(_) | Err(_) => {
+            eprintln!("list failed: no catalog answer");
+            1
+        }
+    };
+    let _ = cmd_tx.send(worker::Cmd::Quit);
+    let _ = handle.join();
+    code
+}
+
 /// Read-only wire check: list, retrieve the pin, list 100 newest messages.
 /// Prints shapes and counts only — never message content or the token.
 fn probe(cfg: &config::Config) -> i32 {
@@ -138,6 +173,16 @@ fn probe(cfg: &config::Config) -> i32 {
         let convs = r.get("conversations").and_then(Value::as_array).cloned().unwrap_or_default();
         let archived = convs.iter().filter(|c| c.get("archived").and_then(Value::as_bool) == Some(true)).count();
         println!("conversation_list: success={} rows={} archived_returned_despite_filter={archived}", r["success"], convs.len());
+        let mut probe_sink = |_m: Value| -> Option<Value> { None };
+        match worker::list_agent_catalog(&mut c, &cfg.agent_id, &mut probe_sink) {
+            Ok((rows, pages)) => {
+                println!("catalog (agent, unarchived): threads={} pages={pages}", rows.len());
+                for t in rows.iter().take(15) {
+                    println!("  {} last_message_at={}", t.get("id").and_then(Value::as_str).unwrap_or("?"), t.get("last_message_at").unwrap_or(&Value::Null));
+                }
+            }
+            Err(e) => println!("catalog: {e}"),
+        }
         let registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
         println!("registry: pin={:?} members={}", registry.pin, registry.members().len());
         for id in registry.members() {
