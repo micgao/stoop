@@ -615,13 +615,17 @@ impl App {
         if side_w > 0 {
             self.draw_sidebar(f, cols[0]);
         }
-        let composer_h = (self.composer.lines().count().max(1) as u16 + 2).min(8);
+        // Height follows the wrapped rows (not the logical lines), so text
+        // past the box width stays visible as it is typed.
+        let view = self.composer_view();
+        let layout = composer_layout(&view.0, cols[1].width as usize);
+        let composer_h = layout.lines.len().clamp(1, COMPOSER_MAX_ROWS) as u16 + 2;
         let main = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(composer_h)])
             .split(cols[1]);
         self.draw_transcript(f, main[0]);
-        self.draw_composer(f, main[1]);
+        self.draw_composer(f, main[1], view, layout);
         f.render_widget(
             Paragraph::new(status_lines).style(Style::default().bg(CHARCOAL3).fg(CREAM)),
             rows[1],
@@ -707,29 +711,45 @@ impl App {
         f.render_widget(Paragraph::new(view).style(Style::default().bg(CHARCOAL)), r);
     }
 
-    fn draw_composer(&self, f: &mut Frame, r: Rect) {
+    /// What the composer box shows: text, title, border colour, and whether
+    /// the terminal cursor belongs at the end of the text.
+    fn composer_view(&self) -> (String, String, Color, bool) {
         let border = if self.focus == Focus::Composer { AMBER } else { CHARCOAL3 };
         let title = if self.turn_running {
             " puck is replying… "
         } else if self.creating || self.resolving {
             " creating thread… (draft kept) "
         } else if self.current.is_none() {
-            " new thread · Enter creates it and sends · Tab threads "
+            " new thread · Enter creates it and sends · Shift-Enter newline · Tab threads "
         } else if self.can_send {
             " message · Enter send · Shift-Enter newline · Tab threads · Ctrl-O older · Ctrl-N new "
         } else {
             " offline · Ctrl-R reconnect "
         };
-        let (text, title, border) = match &self.prompt {
-            Some(Prompt::Rename { buf, .. }) => (buf.clone(), " rename thread · Enter save · Esc cancel ".to_string(), AMBER),
-            Some(Prompt::Archive { title, .. }) => (format!("Archive \"{title}\"? y = archive, any other key cancels"), " archive thread ".to_string(), RED),
-            None => (self.composer.clone(), title.to_string(), border),
-        };
-        let p = Paragraph::new(text)
+        match &self.prompt {
+            Some(Prompt::Rename { buf, .. }) => (buf.clone(), " rename thread · Enter save · Esc cancel ".to_string(), AMBER, true),
+            Some(Prompt::Archive { title, .. }) => (format!("Archive \"{title}\"? y = archive, any other key cancels"), " archive thread ".to_string(), RED, false),
+            None => (self.composer.clone(), title.to_string(), border, self.focus == Focus::Composer),
+        }
+    }
+
+    /// The composer is laid out by `composer_layout`, so the rows drawn and
+    /// the cursor cell come from one computation. The box grows to
+    /// `COMPOSER_MAX_ROWS` text rows, then scrolls to keep the cursor row in
+    /// view.
+    fn draw_composer(&self, f: &mut Frame, r: Rect, view: (String, String, Color, bool), layout: ComposerLayout) {
+        let (_, title, border, show_cursor) = view;
+        let visible = r.height.saturating_sub(2) as usize;
+        let offset = (layout.cursor.0 + 1).saturating_sub(visible);
+        let lines: Vec<Line> = layout.lines.into_iter().skip(offset).take(visible).map(Line::raw).collect();
+        let p = Paragraph::new(lines)
             .block(Block::default().borders(Borders::TOP | Borders::BOTTOM).border_style(Style::default().fg(border)).title(title))
-            .style(Style::default().bg(CHARCOAL2).fg(CREAM))
-            .wrap(ratatui::widgets::Wrap { trim: false });
+            .style(Style::default().bg(CHARCOAL2).fg(CREAM));
         f.render_widget(p, r);
+        if show_cursor && visible > 0 {
+            let (row, col) = layout.cursor;
+            f.set_cursor_position((r.x + col as u16, r.y + 1 + (row - offset) as u16));
+        }
     }
 
     /// `online | model | ctx 24k/128k (19%) | last turn 3.2k in / 640 out | —`
@@ -899,6 +919,62 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// Text rows the composer grows to before it scrolls.
+const COMPOSER_MAX_ROWS: usize = 6;
+
+/// The composer's soft-wrapped rows and the cursor cell `(row, col)` at the
+/// end of the text, from one pass so they always agree.
+#[derive(Debug, PartialEq)]
+pub struct ComposerLayout {
+    pub lines: Vec<String>,
+    pub cursor: (usize, usize),
+}
+
+/// Soft-wrap composer text to `width` display columns. Unlike `wrap` (used
+/// for the transcript) it keeps every character, spaces included, so the
+/// cursor moves on every keystroke: words move whole to the next row when
+/// they fit there, longer words and runs of spaces break by character, and
+/// wide characters never straddle the edge. Explicit newlines start rows.
+/// When the text exactly fills its last row the cursor sits at the start of
+/// a fresh row, never past the right edge.
+pub fn composer_layout(text: &str, width: usize) -> ComposerLayout {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        let mut lw = 0usize;
+        let mut rest = para;
+        while !rest.is_empty() {
+            let space = rest.starts_with(' ');
+            let end = rest.find(|c: char| (c == ' ') != space).unwrap_or(rest.len());
+            let (token, tail) = rest.split_at(end);
+            rest = tail;
+            let tw: usize = token.chars().map(|c| c.width().unwrap_or(0)).sum();
+            if !space && lw > 0 && lw + tw > width && tw <= width {
+                lines.push(std::mem::take(&mut line));
+                lw = 0;
+            }
+            for ch in token.chars() {
+                let cw = ch.width().unwrap_or(0);
+                if lw > 0 && lw + cw > width {
+                    lines.push(std::mem::take(&mut line));
+                    lw = 0;
+                }
+                line.push(ch);
+                lw += cw;
+            }
+        }
+        lines.push(line);
+    }
+    let row = lines.len() - 1;
+    let col: usize = lines[row].chars().map(|c| c.width().unwrap_or(0)).sum();
+    if col >= width {
+        lines.push(String::new());
+        return ComposerLayout { cursor: (row + 1, 0), lines };
+    }
+    ComposerLayout { lines, cursor: (row, col) }
 }
 
 /// A fresh otid (UUID v4 shape) from the OS RNG; matches Puck Chat's
@@ -1088,6 +1164,75 @@ mod tests {
         // Plain Enter still sends (here: the first send creates the thread).
         app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(drain(&rx).as_slice(), [Cmd::Create { summary }] if summary == "draft"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn composer_wraps_and_keeps_every_character() {
+        let l = composer_layout("hello there world", 10);
+        assert_eq!(l.lines, vec!["hello ", "there ", "world"]);
+        assert_eq!(l.cursor, (2, 5));
+        // Nothing is dropped: spaces at the edge are kept, so typing one
+        // always moves the cursor.
+        for text in ["aaaaaaaaaa   b", "a  b   c    d", "word  ", "x\n\ny  z"] {
+            let l = composer_layout(text, 4);
+            assert_eq!(l.lines.concat(), text.replace('\n', ""), "{text:?}");
+            assert!(l.lines.iter().all(|s| s.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() <= 4), "{text:?}");
+        }
+        // Explicit newlines start rows; a trailing newline puts the cursor on
+        // the empty row.
+        assert_eq!(composer_layout("a\nb\n", 10), ComposerLayout { lines: vec!["a".into(), "b".into(), "".into()], cursor: (2, 0) });
+        // A word longer than the row breaks by character.
+        assert_eq!(composer_layout("abcdefghij", 4).lines, vec!["abcd", "efgh", "ij"]);
+        assert_eq!(composer_layout("", 10).cursor, (0, 0));
+    }
+
+    #[test]
+    fn composer_cursor_never_passes_the_right_edge() {
+        // Exactly full: the cursor moves to a fresh row, where the next
+        // character will land.
+        let l = composer_layout("abcd", 4);
+        assert_eq!((l.lines.len(), l.cursor), (2, (1, 0)));
+        let l = composer_layout("ab cd", 5);
+        assert_eq!(l.cursor, (1, 0));
+        // Wide characters never straddle the edge.
+        let l = composer_layout("ab日本", 5);
+        assert_eq!(l.lines, vec!["ab日", "本"]);
+        assert_eq!(l.cursor, (1, 2));
+        for n in 0..40 {
+            let text = "ab 日本 c".repeat(n);
+            let l = composer_layout(&text, 7);
+            assert!(l.cursor.1 < 7 && l.cursor.0 == l.lines.len() - 1, "n={n}");
+        }
+    }
+
+    #[test]
+    fn long_draft_stays_visible_with_the_cursor_after_it() {
+        use ratatui::backend::TestBackend;
+        let (mut app, _rx, dir) = harness("wrap-draw");
+        app.new_thread();
+        // 40 columns: no sidebar, so the composer is the full width.
+        let mut term = ratatui::Terminal::new(TestBackend::new(40, 20)).unwrap();
+        let draft = format!("{}END", "lorem ipsum dolor ".repeat(4));
+        type_str(&mut app, &draft);
+        term.draw(|f| app.draw(f)).unwrap();
+        let layout = composer_layout(&draft, 40);
+        assert!(layout.lines.len() > 1, "the draft is wider than the box");
+        let buf = term.backend().buffer().clone();
+        let row_text = |y: u16| (0..40).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        let pos = term.get_cursor_position().unwrap();
+        // The cursor sits right after "END", on a row that shows it.
+        assert!(row_text(pos.y).trim_end().ends_with("END"), "{:?}", row_text(pos.y));
+        assert_eq!(pos.x as usize, row_text(pos.y).trim_end().chars().count());
+        // Typing past the box keeps scrolling: with far more text than the box
+        // holds, the last row typed is still the cursor row.
+        type_str(&mut app, &" more words".repeat(40));
+        type_str(&mut app, " TAIL");
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let pos = term.get_cursor_position().unwrap();
+        let row: String = (0..40).map(|x| buf[(x, pos.y)].symbol().to_string()).collect();
+        assert!(row.trim_end().ends_with("TAIL"), "{row:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
