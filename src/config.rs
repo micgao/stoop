@@ -102,9 +102,9 @@ impl Config {
         };
 
         let ws_url = pin_loopback_url(&get("PUCK_APP_URL").unwrap_or_else(|| DEFAULT_URL.into()))?;
-        let token_file = PathBuf::from(
-            get("PUCK_TOKEN_FILE").ok_or("PUCK_TOKEN_FILE is not set (env or ~/.config/puck-chat/env)")?,
-        );
+        let token_file = PathBuf::from(get("PUCK_TOKEN_FILE").ok_or_else(|| {
+            format!("PUCK_TOKEN_FILE is not set (env or {})", env_path.display())
+        })?);
         let agent_id = get("PUCK_CHAT_AGENT_ID").ok_or("PUCK_CHAT_AGENT_ID is not set")?;
         if !is_id(&agent_id) {
             return Err("PUCK_CHAT_AGENT_ID is not a valid id".into());
@@ -129,23 +129,25 @@ impl Config {
 /// Read the bearer token on connect: a bounded regular file holding one
 /// printable-ASCII token with no spaces. Errors never include the token.
 pub fn read_token(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|_| "token file is unreadable".to_string())?;
+    // Name the path, so a stale PUCK_TOKEN_FILE (an old home, say) is visible.
+    let p = path.display();
+    let meta = fs::metadata(path).map_err(|e| format!("token file {p} is unreadable: {e}"))?;
     if !meta.is_file() {
-        return Err("token file is not a regular file".into());
+        return Err(format!("token file {p} is not a regular file"));
     }
     if meta.len() > MAX_TOKEN_FILE_BYTES {
-        return Err("token file is too large".into());
+        return Err(format!("token file {p} is too large"));
     }
     let mut buf = String::new();
     fs::File::open(path)
         .and_then(|f| f.take(MAX_TOKEN_FILE_BYTES).read_to_string(&mut buf))
-        .map_err(|_| "token file is unreadable".to_string())?;
+        .map_err(|e| format!("token file {p} is unreadable: {e}"))?;
     let token = buf.trim();
     if token.is_empty() {
-        return Err("token file is empty".into());
+        return Err(format!("token file {p} is empty"));
     }
     if !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("token file must hold one printable token without spaces".into());
+        return Err(format!("token file {p} must hold one printable token without spaces"));
     }
     Ok(token.to_string())
 }
@@ -170,5 +172,19 @@ mod tests {
         assert_eq!(m["A"], "1");
         assert_eq!(m["B"], "two");
         assert_eq!(m["C"], "3");
+    }
+
+    #[test]
+    fn token_errors_name_the_path_not_the_token() {
+        let dir = std::env::temp_dir().join(format!("porch-chat-tok-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing");
+        let e = read_token(&missing).unwrap_err();
+        assert!(e.contains(&missing.display().to_string()), "{e}");
+        let bad = dir.join("bad");
+        fs::write(&bad, "sekrit with space").unwrap();
+        let e = read_token(&bad).unwrap_err();
+        assert!(e.contains(&bad.display().to_string()) && !e.contains("sekrit"), "{e}");
+        fs::remove_dir_all(&dir).ok();
     }
 }
