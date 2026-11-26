@@ -582,7 +582,14 @@ impl App {
                 }
                 _ => {}
             },
-            (KeyCode::Enter, _) if k.modifiers.contains(KeyModifiers::ALT) => self.composer.push('\n'),
+            // Shift-Enter is the newline (Alt-Enter belongs to the compositor);
+            // Ctrl-J is the same for terminals without the kitty keyboard
+            // protocol, where Shift-Enter arrives as a bare Enter.
+            (KeyCode::Enter, _) if k.modifiers == KeyModifiers::SHIFT => self.composer.push('\n'),
+            (KeyCode::Char('j'), true) => self.composer.push('\n'),
+            // Any other modified Enter (Alt, Ctrl, Super) does nothing: never
+            // a send the user did not mean.
+            (KeyCode::Enter, _) if !k.modifiers.is_empty() => {}
             (KeyCode::Enter, _) => self.send(),
             (KeyCode::Backspace, _) => {
                 self.composer.pop();
@@ -709,7 +716,7 @@ impl App {
         } else if self.current.is_none() {
             " new thread · Enter creates it and sends · Tab threads "
         } else if self.can_send {
-            " message · Enter send · Alt-Enter newline · Tab threads · Ctrl-O older · Ctrl-N new "
+            " message · Enter send · Shift-Enter newline · Tab threads · Ctrl-O older · Ctrl-N new "
         } else {
             " offline · Ctrl-R reconnect "
         };
@@ -1040,5 +1047,47 @@ mod tests {
         assert_eq!(title_from_draft("  \nhello there\nmore"), "hello there");
         assert_eq!(title_from_draft("Porch"), "New conversation");
         assert_eq!(title_from_draft(&"x".repeat(90)).len(), 60);
+    }
+
+    fn key(code: KeyCode, m: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, m)
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn shift_enter_and_ctrl_j_insert_a_newline_without_sending() {
+        let (mut app, rx, dir) = harness("keys-nl");
+        app.new_thread();
+        drain(&rx);
+        type_str(&mut app, "one");
+        app.on_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_str(&mut app, "two");
+        app.on_key(key(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        type_str(&mut app, "three");
+        assert_eq!(app.composer, "one\ntwo\nthree");
+        assert!(drain(&rx).is_empty(), "a newline never sends");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn alt_enter_neither_newlines_nor_sends() {
+        let (mut app, rx, dir) = harness("keys-alt");
+        app.new_thread();
+        drain(&rx);
+        type_str(&mut app, "draft");
+        for m in [KeyModifiers::ALT, KeyModifiers::CONTROL, KeyModifiers::ALT | KeyModifiers::SHIFT] {
+            app.on_key(key(KeyCode::Enter, m));
+        }
+        assert_eq!(app.composer, "draft");
+        assert!(drain(&rx).is_empty());
+        // Plain Enter still sends (here: the first send creates the thread).
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Create { summary }] if summary == "draft"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

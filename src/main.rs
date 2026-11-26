@@ -14,14 +14,23 @@ use std::io;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crossterm::event::{self, Event as TermEvent, KeyEventKind};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crossterm::event::{self, Event as TermEvent, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use serde_json::{json, Value};
 
+/// Set once the kitty keyboard protocol flags were pushed, so restore pops
+/// exactly what was pushed.
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+
 fn restore_terminal() {
+    if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
@@ -60,7 +69,7 @@ fn main() {
         std::process::exit(spike_turn(&cfg, message));
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("porch-chat [--probe]\n  Tab threads/composer · Enter send/open · Alt-Enter newline · PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit");
+        println!("porch-chat [--probe | --list]\n  Tab threads/composer · Enter send/open · Shift-Enter (or Ctrl-J) newline · PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit");
         return;
     }
 
@@ -89,6 +98,15 @@ fn main() {
     if let Err(e) = enable_raw_mode().and_then(|_| execute!(io::stdout(), EnterAlternateScreen)) {
         eprintln!("porch-chat: terminal setup failed: {e}");
         std::process::exit(1);
+    }
+    // Shift-Enter is only distinguishable from Enter under the kitty keyboard
+    // protocol (CSI 13;2u). Disambiguate-only keeps unmodified Enter, Tab and
+    // Backspace on their legacy bytes. Terminals without it send a bare CR
+    // for Shift-Enter; Ctrl-J is the newline there.
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)).is_ok()
+    {
+        KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
     }
     let mut terminal = match Terminal::new(CrosstermBackend::new(io::stdout())) {
         Ok(t) => t,
