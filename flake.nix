@@ -35,17 +35,74 @@
           type = "app";
           program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat}/bin/porch-chat";
         };
-        # `nix run .#install` installs the static build to ~/.local/bin with a
-        # rollback copy (porch-chat.bak); `nix run .#install -- --rollback`
-        # swaps back. Same logic as scripts/install.sh, binary baked in.
-        install = {
+        # `nix run .#install` installs the static build to
+        # ${PORCH_CHAT_BIN_DIR:-~/.local/bin}/porch-chat, keeping the previous
+        # binary as porch-chat.bak. Installing the same build twice changes
+        # nothing (the .bak is not overwritten with an identical copy).
+        # `nix run .#install -- --rollback` swaps porch-chat <-> porch-chat.bak,
+        # so running it again undoes the rollback.
+        install = let
+          static = "${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat-static}/bin/porch-chat";
+          cu = "${pkgs.coreutils}/bin";
+          cmp = "${pkgs.diffutils}/bin/cmp";
+        in {
           type = "app";
           program = toString (pkgs.writeShellScript "porch-chat-install" ''
             set -euo pipefail
-            for a in "$@"; do
-              if [ "$a" = "--rollback" ]; then exec ${pkgs.bash}/bin/bash ${./scripts/install.sh} "$@"; fi
+
+            dir="''${PORCH_CHAT_BIN_DIR:-$HOME/.local/bin}"
+            dest="$dir/porch-chat"
+            bak="$dir/porch-chat.bak"
+            mode=install
+
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                --rollback) mode=rollback; shift ;;
+                -h|--help)
+                  echo 'usage: nix run .#install [-- --rollback]'
+                  echo '  installs the static porch-chat to ''${PORCH_CHAT_BIN_DIR:-~/.local/bin}, keeping the'
+                  echo '  previous build as porch-chat.bak; --rollback swaps the two.'
+                  exit 0 ;;
+                *) echo "install: unknown argument: $1" >&2; exit 2 ;;
+              esac
             done
-            exec ${pkgs.bash}/bin/bash ${./scripts/install.sh} --from ${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat-static}/bin/porch-chat "$@"
+
+            ${cu}/mkdir -p "$dir"
+
+            if [ "$mode" = rollback ]; then
+              if [ ! -f "$bak" ]; then
+                echo "rollback: no $bak to roll back to" >&2
+                exit 1
+              fi
+              # Swap, so a rollback can itself be undone with another --rollback.
+              tmp="$dir/.porch-chat.swap.$$"
+              ${cu}/cp -p "$bak" "$tmp"
+              if [ -f "$dest" ]; then ${cu}/cp -p "$dest" "$bak"; fi
+              ${cu}/mv -f "$tmp" "$dest"
+              ${cu}/chmod 0755 "$dest"
+              echo "rolled back: $dest <- previous build (the replaced one is now $bak)"
+              exit 0
+            fi
+
+            if [ -f "$dest" ] && ${cmp} -s ${static} "$dest"; then
+              if [ -f "$bak" ]; then note="rollback copy kept"; else note="no rollback copy"; fi
+              echo "up to date: $dest (unchanged; $note)"
+              exit 0
+            fi
+
+            if [ -f "$dest" ]; then
+              ${cu}/cp -p "$dest" "$bak"
+              echo "previous build kept as $bak"
+            fi
+            tmp="$dir/.porch-chat.new.$$"
+            ${cu}/cp ${static} "$tmp"
+            ${cu}/chmod 0755 "$tmp"
+            ${cu}/mv -f "$tmp" "$dest"   # atomic replace on the same filesystem
+            echo "installed: $dest"
+            case ":$PATH:" in
+              *":$dir:"*) ;;
+              *) echo "note: $dir is not on PATH in this shell" ;;
+            esac
           '');
         };
         default = porch-chat;

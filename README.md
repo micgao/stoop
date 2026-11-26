@@ -31,7 +31,6 @@ nix run .#install -- --rollback   # one-command rollback to porch-chat.bak
 - Installing keeps the previous binary as `~/.local/bin/porch-chat.bak`.
 - Re-installing the same build is a no-op (the rollback copy is left alone).
 - `--rollback` swaps the two, so running it again undoes the rollback.
-- Without nix: `scripts/install.sh --from PATH` / `scripts/install.sh --rollback`.
 - `PORCH_CHAT_BIN_DIR` overrides the destination.
 
 The installed binary is static (no dynamic dependencies) and needs nothing but
