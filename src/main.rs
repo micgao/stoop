@@ -36,23 +36,24 @@ fn restore_terminal() {
 }
 
 fn main() {
-    let cfg = match config::Config::load() {
+    // clap handles -h/--help (flags plus key bindings) and rejects unknown
+    // flags with exit 2, before any config is read.
+    let cli = <config::Cli as clap::Parser>::parse();
+    let cfg = match config::Config::load(&cli.overrides) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("porch-chat: {e}");
             std::process::exit(2);
         }
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--probe") {
+    if cli.probe {
         std::process::exit(probe(&cfg));
     }
-    if args.iter().any(|a| a == "--list") {
+    if cli.list {
         std::process::exit(list(&cfg));
     }
-    if let Some(i) = args.iter().position(|a| a == "--lease-probe") {
+    if let Some(id) = cli.lease_probe {
         // Cross-instance lease check: exit 0 if free (taken and released), 3 if held.
-        let id = args.get(i + 1).cloned().unwrap_or_default();
         match lease::acquire(&lease::lock_dir(&cfg.state_file), &id) {
             Ok(_) => {
                 println!("lease {id}: free");
@@ -64,13 +65,8 @@ fn main() {
             }
         }
     }
-    if args.iter().any(|a| a == "--spike-turn") {
-        let message = args.iter().position(|a| a == "--message").and_then(|i| args.get(i + 1)).cloned();
-        std::process::exit(spike_turn(&cfg, message));
-    }
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("porch-chat [--probe | --list]\n  Tab threads/composer · Enter send/open · Shift-Enter (or Ctrl-J) newline · PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit");
-        return;
+    if cli.spike_turn {
+        std::process::exit(spike_turn(&cfg, cli.message));
     }
 
     let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());

@@ -2,12 +2,15 @@
 //!
 //! The household env file (`~/.config/puck-chat/env`) is the one source of
 //! settings. Values already in the process environment win, so a caller can
-//! override any of them for one run.
+//! override any of them for one run; `--token-file`, `--env-file` and
+//! `--agent-id` beat both.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use clap::{Args, Parser};
 
 pub const DEFAULT_URL: &str = "ws://127.0.0.1:4610";
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
@@ -85,11 +88,106 @@ pub fn pin_loopback_url(raw: &str) -> Result<String, String> {
     Ok(format!("ws://{authority}{path}"))
 }
 
+/// Key bindings, shown after the flag list in `--help`.
+const KEYS_HELP: &str = "Keys: Tab threads/composer · Enter send/open · Shift-Enter (or Ctrl-J) newline · \
+PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit";
+
+/// The porch-chat command line. With no mode flag it opens the terminal UI.
+#[derive(Debug, Parser)]
+#[command(
+    name = "porch-chat",
+    about = "Puck's household terminal client for the loopback App Server.",
+    after_help = KEYS_HELP,
+    args_override_self = true
+)]
+pub struct Cli {
+    /// Read-only wire check; prints shapes, never content, then exits.
+    #[arg(long)]
+    pub probe: bool,
+    /// List the bound agent's threads, then exit.
+    #[arg(long)]
+    pub list: bool,
+    /// Cross-instance lease check for one conversation: exit 0 if free, 3 if held.
+    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
+    pub lease_probe: Option<String>,
+    /// One live turn in a throwaway thread, headless.
+    #[arg(long)]
+    pub spike_turn: bool,
+    /// Message for --spike-turn.
+    #[arg(long, value_name = "TEXT", num_args = 0..=1)]
+    pub message: Option<String>,
+    #[command(flatten)]
+    pub overrides: Overrides,
+}
+
+/// Per-run overrides of what the env file (or process env) says.
+#[derive(Debug, Clone, Default, PartialEq, Args)]
+pub struct Overrides {
+    /// Bearer-token file; beats PUCK_TOKEN_FILE.
+    #[arg(long, value_name = "PATH", value_parser = parse_token_file)]
+    pub token_file: Option<PathBuf>,
+    /// Env file to read; beats PORCH_CHAT_ENV_FILE and ~/.config/puck-chat/env.
+    #[arg(long, value_name = "PATH")]
+    pub env_file: Option<String>,
+    /// Agent to bind; beats PUCK_CHAT_AGENT_ID, so one env file can serve several residents.
+    #[arg(long, value_name = "ID")]
+    pub agent_id: Option<String>,
+}
+
+/// `--token-file` must name a path: an empty value (or a flag swallowed via
+/// `--token-file=--x`) is an error, as with the hand-rolled parser it replaces.
+fn parse_token_file(v: &str) -> Result<PathBuf, String> {
+    let v = v.trim();
+    if v.is_empty() || v.starts_with("--") {
+        return Err("--token-file needs a path".into());
+    }
+    Ok(PathBuf::from(v))
+}
+
+/// Trimmed, non-empty: the `get()` rule, so an empty source falls through.
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Env file path: `--env-file`, then `PORCH_CHAT_ENV_FILE`, then the default.
+fn resolve_env_path(cli: Option<String>, env_value: Option<String>, home: &Path) -> PathBuf {
+    non_empty(cli)
+        .or_else(|| non_empty(env_value))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config/puck-chat/env"))
+}
+
+/// Agent id: `--agent-id`, then `PUCK_CHAT_AGENT_ID` (process env, then env file).
+fn resolve_agent_id(cli: Option<String>, env_value: Option<String>) -> Result<String, String> {
+    let id = non_empty(cli)
+        .or(env_value)
+        .ok_or("PUCK_CHAT_AGENT_ID is not set (--agent-id, env, or env file)")?;
+    if !is_id(&id) {
+        return Err("PUCK_CHAT_AGENT_ID is not a valid id".into());
+    }
+    Ok(id)
+}
+
+/// The CLI flag wins over `PUCK_TOKEN_FILE` (process env, then env file), so
+/// the launcher can always override whatever path is written down elsewhere.
+fn resolve_token_file(
+    cli: Option<PathBuf>,
+    env_value: Option<String>,
+    env_path: &Path,
+) -> Result<PathBuf, String> {
+    cli.or_else(|| env_value.map(PathBuf::from)).ok_or_else(|| {
+        format!("PUCK_TOKEN_FILE is not set (--token-file, env, or {})", env_path.display())
+    })
+}
+
 impl Config {
-    pub fn load() -> Result<Config, String> {
-        let env_path = std::env::var_os("PORCH_CHAT_ENV_FILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join(".config/puck-chat/env"));
+    /// CLI overrides beat the process env, which beats the env file.
+    pub fn load(ov: &Overrides) -> Result<Config, String> {
+        let env_path = resolve_env_path(
+            ov.env_file.clone(),
+            std::env::var_os("PORCH_CHAT_ENV_FILE").map(|v| v.to_string_lossy().into_owned()),
+            &home(),
+        );
         let file_vars = fs::read_to_string(&env_path)
             .map(|t| parse_env_file(&t))
             .unwrap_or_default();
@@ -102,13 +200,8 @@ impl Config {
         };
 
         let ws_url = pin_loopback_url(&get("PUCK_APP_URL").unwrap_or_else(|| DEFAULT_URL.into()))?;
-        let token_file = PathBuf::from(get("PUCK_TOKEN_FILE").ok_or_else(|| {
-            format!("PUCK_TOKEN_FILE is not set (env or {})", env_path.display())
-        })?);
-        let agent_id = get("PUCK_CHAT_AGENT_ID").ok_or("PUCK_CHAT_AGENT_ID is not set")?;
-        if !is_id(&agent_id) {
-            return Err("PUCK_CHAT_AGENT_ID is not a valid id".into());
-        }
+        let token_file = resolve_token_file(ov.token_file.clone(), get("PUCK_TOKEN_FILE"), &env_path)?;
+        let agent_id = resolve_agent_id(ov.agent_id.clone(), get("PUCK_CHAT_AGENT_ID"))?;
         let porch_conversation_id = get("PUCK_PORCH_CONVERSATION_ID").filter(|s| is_id(s));
         let registry_file = get("PORCH_CHAT_REGISTRY").map(PathBuf::from).unwrap_or_else(|| {
             let own = home().join(".config/porch-chat/registry.json");
@@ -186,5 +279,97 @@ mod tests {
         let e = read_token(&bad).unwrap_err();
         assert!(e.contains(&bad.display().to_string()) && !e.contains("sekrit"), "{e}");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn cli(v: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("porch-chat").chain(v.iter().copied()))
+    }
+
+    #[test]
+    fn token_file_flag_parse() {
+        assert_eq!(cli(&["--probe"]).unwrap().overrides.token_file, None);
+        assert_eq!(
+            cli(&["--token-file", "/persist/puck/t", "--probe"]).unwrap().overrides.token_file,
+            Some(PathBuf::from("/persist/puck/t"))
+        );
+        assert_eq!(
+            cli(&["--list", "--token-file=/a/b"]).unwrap().overrides.token_file,
+            Some(PathBuf::from("/a/b"))
+        );
+        assert!(cli(&["--token-file"]).is_err());
+        assert!(cli(&["--token-file="]).is_err());
+        assert!(cli(&["--token-file", "--probe"]).is_err());
+        assert!(cli(&["--token-file=--probe"]).is_err());
+        // Last one wins, as before.
+        assert_eq!(
+            cli(&["--token-file=/a", "--token-file=/b"]).unwrap().overrides.token_file,
+            Some(PathBuf::from("/b"))
+        );
+    }
+
+    #[test]
+    fn mode_flags_parse() {
+        let c = cli(&[]).unwrap();
+        assert!(!c.probe && !c.list && !c.spike_turn && c.lease_probe.is_none());
+        assert_eq!(c.overrides, Overrides::default());
+        let c = cli(&["--probe", "--list"]).unwrap();
+        assert!(c.probe && c.list);
+        assert_eq!(cli(&["--lease-probe", "conv-1"]).unwrap().lease_probe.as_deref(), Some("conv-1"));
+        assert_eq!(cli(&["--lease-probe"]).unwrap().lease_probe.as_deref(), Some(""));
+        let c = cli(&["--spike-turn", "--message", "hi there"]).unwrap();
+        assert!(c.spike_turn);
+        assert_eq!(c.message.as_deref(), Some("hi there"));
+        assert!(cli(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn override_flags_parse() {
+        let c = cli(&["--env-file", "/shared/env", "--agent-id=agent-7", "--probe"]).unwrap();
+        assert_eq!(c.overrides.env_file.as_deref(), Some("/shared/env"));
+        assert_eq!(c.overrides.agent_id.as_deref(), Some("agent-7"));
+        assert!(c.probe);
+        assert!(cli(&["--env-file"]).is_err());
+        assert!(cli(&["--agent-id"]).is_err());
+    }
+
+    #[test]
+    fn env_file_precedence() {
+        let home = Path::new("/h");
+        let flag = Some("/flag/env".to_string());
+        let env = Some("/proc/env".to_string());
+        assert_eq!(resolve_env_path(flag.clone(), env.clone(), home), PathBuf::from("/flag/env"));
+        assert_eq!(resolve_env_path(None, env.clone(), home), PathBuf::from("/proc/env"));
+        assert_eq!(resolve_env_path(None, None, home), PathBuf::from("/h/.config/puck-chat/env"));
+        // Empty values fall through to the next source.
+        assert_eq!(resolve_env_path(Some(" ".into()), env.clone(), home), PathBuf::from("/proc/env"));
+        assert_eq!(
+            resolve_env_path(Some(String::new()), Some(String::new()), home),
+            PathBuf::from("/h/.config/puck-chat/env")
+        );
+    }
+
+    #[test]
+    fn agent_id_precedence() {
+        let env = Some("agent-env".to_string());
+        assert_eq!(resolve_agent_id(Some("agent-flag".into()), env.clone()).unwrap(), "agent-flag");
+        assert_eq!(resolve_agent_id(None, env.clone()).unwrap(), "agent-env");
+        assert_eq!(resolve_agent_id(Some("".into()), env.clone()).unwrap(), "agent-env");
+        assert!(resolve_agent_id(None, None).unwrap_err().contains("--agent-id"));
+        // The flag is validated like the env value.
+        assert!(resolve_agent_id(Some("bad id!".into()), env).is_err());
+    }
+
+    #[test]
+    fn token_file_flag_beats_env() {
+        let envf = Path::new("/x/env");
+        let cli = Some(PathBuf::from("/persist/puck/.config/letta-app-server/token"));
+        let stale = Some("/home/puck/.config/letta-app-server/token".to_string());
+        assert_eq!(resolve_token_file(cli.clone(), stale.clone(), envf).unwrap(), cli.unwrap());
+        assert_eq!(
+            resolve_token_file(None, stale.clone(), envf).unwrap(),
+            PathBuf::from(stale.unwrap())
+        );
+        let e = resolve_token_file(None, None, envf).unwrap_err();
+        assert!(e.contains("--token-file") && e.contains("/x/env"), "{e}");
     }
 }

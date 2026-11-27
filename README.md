@@ -13,6 +13,12 @@ porch-chat --probe      # read-only wire check; prints shapes, never content
 
 Settings come from `~/.config/puck-chat/env` (`PUCK_APP_URL`,
 `PUCK_TOKEN_FILE`, `PUCK_CHAT_AGENT_ID`, `PUCK_PORCH_CONVERSATION_ID`).
+`--token-file <path>` overrides `PUCK_TOKEN_FILE` for that run, so a launcher
+can always supply the token path itself. `--env-file <path>` overrides the
+env file path for that run (beats `PORCH_CHAT_ENV_FILE`, then the default
+above). `--agent-id <id>` binds a different agent than the env file's
+`PUCK_CHAT_AGENT_ID`, so one shared env file can serve several residents.
+`porch-chat --help` lists every flag.
 Optional: `PORCH_CHAT_PERMISSION_MODE` (unset = no mode sent; tool-approval
 requests that reach the client are denied).
 
