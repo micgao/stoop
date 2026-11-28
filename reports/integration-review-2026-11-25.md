@@ -1,0 +1,38 @@
+# Porch Chat integration review, 2026-11-25
+
+**Verdict — hold merge and daily adoption.** The merge preserved the interactive resume boundary and the audit’s input protections. Three independent regression cases exposed remaining routing and reconnect failures. The decision on true socket loss and quitting mid-reply remains Michael’s.
+
+Reviewed `integration/adoption` at `5f6ab46` (code tip `d03c4b2`). The merge `5d125a3` has both `f8646e3` and `e9a3b8e` as parents. `e9a3b8e` is the targeting parent, a different revision from the integration tip. Source locations below refer to the reviewed revision.
+
+## Merge overlaps
+
+| Prior concern | Review |
+| --- | --- |
+| Interactive target versus headless activity | Correctly merged. The interactive app gets the state path and remembers a successful open. The headless app has no state path. Its collision check reads state without changing it, including when the file is corrupt. Registry and intent writes preserve the resume pointer. |
+| Startup, explicit new thread, paste, and first-send target | Correctly merged for the original reproducers. Early Enter keeps the draft, Ctrl-N cancels automatic selection while still permitting abandoned-intent recovery, and bracketed paste never submits. The sidebar guard and the target ID on the queued first send prevent the original sidebar redirect. Recovery can still assign a different draft to an old thread, as detailed below. |
+| Corrupt state and concurrent writers | The transactional write owns the state lock before quarantining malformed JSON. Unreadable state cannot be overwritten by that path. Intent updates are keyed by ID and concurrent writes no longer replace the full intent set. Ownership across abandoned intents remains incomplete. |
+| History reconciliation and repeated reconnect | The original in-flight pagination case passes, as do fast failed replacement, repeated reconnect lease retention and the archive guard. Combining failed replacement with old-generation pagination still breaks reconciliation. A slow replacement can also starve the old socket. |
+| Abort | The original no-op/refusal and idle-before-ack cases pass. The worker checks ownership and matches the request ID. One remaining lease edge deserves coverage: on the reattached path, a recovery `sync_response` unconditionally drops the lease if `turn` is empty, even when `owned` is true. This is by inspection, without a verified live server sequence. See `src/worker.rs:707`. |
+
+## Blocking findings
+
+1. **High — a new draft can send into an older recovered conversation.** With an earlier intent still unresolved, enter a different draft in explicit new-thread mode. `first_send_create` stores that new draft next to the existing intent. A successful resolution then sets the old thread as the draft’s target and automatically sends it on `Opened`. I reproduced the command emission with App events. This is inherited behavior that the new target ID guard leaves reachable. Recover and register an abandoned intent independently of the new draft. Only a draft tied to the original operation should automatically send into its recovered conversation. See `src/app.rs:630` and `src/app.rs:673`.
+2. **High — one catalog row can be claimed by the wrong abandoned intent.** I used the fake server with two unlocked intents sharing a title and an overlapping time window, and a single unregistered matching row. Resolving the first intent adopted the row even though it could belong to the second. The live-owner and registered-ID checks are useful but miss this case introduced by supporting multiple intents. Treat rows that also match another outstanding intent as ambiguous. If available, a server-confirmed create identity would remove this ambiguity. See `src/worker.rs:829` and `src/worker.rs:895`.
+3. **High — failed reconnect can leave paging stuck.** Start Load Older, press Ctrl-R before its response is processed, then fail the replacement open while keeping the old socket. The old page is correctly ignored by the generation fence, but `loading_history` remains set. I reproduced that the kept connection queues no reconciliation page, and subsequent Load Older is also gated. Invalidate the request state alongside its generation or track the in-flight request by generation. Add a combined regression covering a kept socket. See `src/app.rs:301`, `src/app.rs:432`, and `src/app.rs:520`.
+
+## Open items from the integration report
+
+| Item | Assessment |
+| --- | --- |
+| 1. True socket loss or quit | Pending Michael’s ruling. The reported live success demonstrates controlled reconnect with overlap. It does not establish survival after the last subscriber is lost. |
+| 2. Old socket is idle during replacement | Confirmed by inspection. The worker takes the old connection out of its pump and waits synchronously for connect, retrieve, runtime start and history on the replacement. The requests have separate 30-second deadlines, in addition to connection and handshake time. Ctrl-R also queues a catalog refresh first; per-member fallback retrieves can further starve the live socket. The App Server source confirms protocol-level WebSocket pings every 30 seconds and a watchdog for three missed replies. A retained socket handle alone cannot answer pings. Service the old socket during replacement and keep catalog I/O out of that critical path. Test with a delayed or failing replacement and a short watchdog on a fake server. I did not induce this timeout on the production server. See `src/app.rs:852`, `src/worker.rs:277`, `src/worker.rs:340` and Letta Code’s `src/websocket/app-server.ts:37`. |
+| 3. Ambiguous create blocks new threads | Confirmed. Multiple matches return an error, the App keeps the intent, and another first send re-enters the same resolver. Refusing to guess is correct. The UI needs a way to leave the intent unresolved and continue, or an explicit action to confirm an exact candidate or abandon that intent. Also, zero matches in the newest 100 rows only means the row was absent from that page. It can be pushed off the page before recovery, so absence there is insufficient evidence to clear an uncertain create and automatically retry. See `src/worker.rs:816`, `src/worker.rs:910`, and `src/app.rs:410`. |
+
+The report’s compatibility and operational notes also stand. An older binary can drop the new intent field when writing, quarantine has no UI notice, and Michael’s account and terminal remain unverified. A scratch install rollback by hash verifies the executable swap. It does not verify an older executable writing newer state.
+
+## Evidence and cleanup
+
+- Independently ran `cargo test --offline` on the exact integration revision in an isolated checkout with loopback enabled. **73 passed, four ignored** (three live and one timing). The original targeting, paste, abort, fast failed reconnect, repeated reconnect, and concurrent-intent tests all passed.
+- Three supplemental tests failed as described above. The two App tests used synthetic events and inspected queued commands. The ambiguity test used the scripted loopback server. No real drafts, messages or new conversations were sent.
+- The live probe, PTY targeting, streaming, live reconnect and install/rollback evidence in the integration report was reviewed as reported. This review did not rerun those live or installation checks or the mutation campaign.
+- The scratch checkout, test modifications, build output and local test state were removed on exit. No branch refs, production state or installed binary were changed. The verdict is the only new workspace file. The pre-existing untracked SDK changelog brief was left alone.
