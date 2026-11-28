@@ -57,6 +57,13 @@ pub fn acquire(dir: &Path, conversation_id: &str) -> Result<Lease, LeaseError> {
     }
 }
 
+/// Release a one-off lease and remove its file. Anyone who opened the file
+/// before the unlink can still lock it, so they must re-check what it guards.
+pub fn discard(dir: &Path, id: &str, lease: Lease) {
+    let _ = fs::remove_file(dir.join(format!("{id}.lock")));
+    drop(lease);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

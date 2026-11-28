@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crossterm::event::{self, Event as TermEvent, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
@@ -27,12 +27,23 @@ use serde_json::{json, Value};
 /// exactly what was pushed.
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 
+/// Auto-approval unless `PORCH_CHAT_PERMISSION_MODE` opts in to a stricter mode.
+fn session_mode(cfg: &config::Config) -> String {
+    match approval::session_mode(cfg.permission_mode.as_deref()) {
+        Ok(m) => m.to_string(),
+        Err(e) => {
+            eprintln!("porch-chat: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn restore_terminal() {
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
 fn main() {
@@ -72,13 +83,7 @@ fn main() {
     let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
     let local = state::LocalState::load(&cfg.state_file);
     registry.threads.extend(local.created_conversation_ids.iter().cloned());
-    // SDK permissionMode, normalized the SDK way. Unset: no mode is sent on
-    // runtime_start (it persists per conversation server-side) and the
-    // approval gate is "standard", so can_use_tool requests are denied.
-    let permission_mode = std::env::var("PORCH_CHAT_PERMISSION_MODE")
-        .ok()
-        .and_then(|m| approval::normalize_mode(Some(m.trim())))
-        .map(str::to_string);
+    let permission_mode = Some(session_mode(&cfg));
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -91,7 +96,7 @@ fn main() {
         default_hook(info);
     }));
 
-    if let Err(e) = enable_raw_mode().and_then(|_| execute!(io::stdout(), EnterAlternateScreen)) {
+    if let Err(e) = enable_raw_mode().and_then(|_| execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)) {
         eprintln!("porch-chat: terminal setup failed: {e}");
         std::process::exit(1);
     }
@@ -113,26 +118,49 @@ fn main() {
         }
     };
 
-    let mut app = app::App::new(cmd_tx.clone(), registry, local, cfg.state_file.clone());
+    let mut app = app::App::new(cmd_tx.clone(), registry, local, Some(cfg.state_file.clone()));
     app.start();
     let result: io::Result<()> = (|| {
+        let mut dirty = true;
         while !app.quit {
-            while let Ok(e) = ev_rx.try_recv() {
-                app.on_event(e);
+            loop {
+                match ev_rx.try_recv() {
+                    Ok(e) => {
+                        app.on_event(e);
+                        dirty = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    // Only a worker panic drops the sender while we run.
+                    Err(mpsc::TryRecvError::Disconnected) => return Err(io::Error::other("the connection worker stopped unexpectedly")),
+                }
             }
-            terminal.draw(|f| app.draw(f))?;
-            if event::poll(Duration::from_millis(50))? {
+            if dirty {
+                terminal.draw(|f| app.draw(f))?;
+                dirty = false;
+            }
+            // Drain queued input before the next draw; the first wait is the
+            // tick that picks up worker events.
+            let mut wait = Duration::from_millis(50);
+            while !app.quit && event::poll(wait)? {
                 match event::read()? {
                     TermEvent::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
+                    TermEvent::Paste(s) => app.on_paste(&s),
                     _ => {}
                 }
+                dirty = true;
+                wait = Duration::ZERO;
             }
         }
         Ok(())
     })();
     let _ = cmd_tx.send(worker::Cmd::Quit);
     restore_terminal();
-    let _ = handle.join();
+    // Let the worker close its socket, but never hang the shell on a stuck
+    // request: process exit closes it (and releases the lease) anyway.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     if let Err(e) = result {
         eprintln!("porch-chat: {e}");
         std::process::exit(1);
@@ -280,17 +308,15 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
 
     let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
     let local = state::LocalState::load(&cfg.state_file);
-    let prior_last = local.last_conversation_id.clone();
     registry.threads.extend(local.created_conversation_ids.iter().cloned());
     let existing = registry.members();
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
-    let mut w = worker::Worker::new(cfg.clone(), registry.clone(), None, cmd_rx, ev_tx);
+    let mut w = worker::Worker::new(cfg.clone(), registry.clone(), Some(session_mode(cfg)), cmd_rx, ev_tx);
     w.trace = true;
     let handle = std::thread::spawn(move || w.run());
-    let mut app = app::App::new(cmd_tx.clone(), registry, local.clone(), cfg.state_file.clone());
-    app.skip_initial_open();
+    let mut app = app::App::new(cmd_tx.clone(), registry, state::LocalState::default(), None);
 
     let t0 = Instant::now();
     let stamp = |t: &Instant| format!("{:>6.2}s", t.elapsed().as_secs_f64());
@@ -380,7 +406,9 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
             break 'run;
         }
         log.push(format!("{} sent input/create_message into {id} (composer cleared={})", stamp(&t0), app.composer_empty()));
+        let mut succeeded = false;
         let settled = pump!(240, |e| {
+            succeeded = matches!(&e, Event::TurnDone { success: true, .. });
             let label = match &e {
                 Event::Delta { msg, .. } => Some(format!("delta→{}", delta_label(msg))),
                 Event::LoopStatus { status, .. } => Some(format!("loop_status {status}")),
@@ -405,6 +433,8 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
         });
         if !settled || app.replying() {
             fail("turn did not settle".into(), &mut log);
+        } else if !succeeded {
+            fail("turn did not succeed".into(), &mut log);
         }
 
         // 4. Render the real transcript pane.
@@ -488,13 +518,10 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
         code = if log.iter().any(|l| l.starts_with("FAIL")) { 1 } else { 0 };
     }
 
-    // 6. Disconnect cleanly; leave the remembered thread as it was.
+    // 6. Disconnect cleanly.
     let _ = cmd_tx.send(Cmd::Quit);
     let joined = handle.join().is_ok();
     log.push(format!("{} worker joined cleanly={joined}", stamp(&t0)));
-    let mut st = state::LocalState::load(&cfg.state_file);
-    st.last_conversation_id = prior_last;
-    let _ = st.save(&cfg.state_file);
     for l in &log {
         println!("{l}");
     }

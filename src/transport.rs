@@ -6,7 +6,7 @@
 //! frame is handed to the caller's sink so stream deltas are never lost.
 
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -16,6 +16,10 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(40);
 
 pub struct Conn {
@@ -35,9 +39,17 @@ impl Conn {
         req.headers_mut().insert("Authorization", value);
         let host = req.uri().host().unwrap_or("127.0.0.1").to_string();
         let port = req.uri().port_u16().unwrap_or(80);
-        let tcp = TcpStream::connect((host.as_str(), port))
+        // A server that accepts but never answers must not wedge the worker.
+        let addr = (host.trim_matches(['[', ']']), port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.find(|s| s.ip().is_loopback()))
+            .ok_or_else(|| format!("App Server host {host} is not loopback"))?;
+        let tcp = TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT)
             .map_err(|e| format!("App Server unreachable at {host}:{port} ({})", e.kind()))?;
         tcp.set_nodelay(true).ok();
+        tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
+        tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
         let (ws, _resp) = tungstenite::client(req, MaybeTlsStream::Plain(tcp)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => {
                 format!("App Server refused upgrade (HTTP {})", r.status())
@@ -162,4 +174,18 @@ pub fn now_nanos() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_server_times_out() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", l.local_addr().unwrap());
+        let t = Instant::now();
+        assert!(Conn::connect(&url, "t", "x").is_err());
+        assert!(t.elapsed() < HANDSHAKE_TIMEOUT * 2);
+    }
 }

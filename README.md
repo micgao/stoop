@@ -6,7 +6,8 @@ App Server (`ws://127.0.0.1:4610`). Plan of record: [DESIGN.md](DESIGN.md).
 ## Run
 
 ```sh
-nix run                 # build and launch the TUI from this checkout
+nix run /srv/goodfellow/repos/porch-gpui   # launch, from any account
+nix profile add /srv/goodfellow/repos/porch-gpui   # put porch-chat on your PATH
 porch-chat              # the installed break-glass binary (~/.local/bin)
 porch-chat --probe      # read-only wire check; prints shapes, never content
 ```
@@ -19,10 +20,14 @@ env file path for that run (beats `PORCH_CHAT_ENV_FILE`, then the default
 above). `--agent-id <id>` binds a different agent than the env file's
 `PUCK_CHAT_AGENT_ID`, so one shared env file can serve several residents.
 `porch-chat --help` lists every flag.
-Optional: `PORCH_CHAT_PERMISSION_MODE` (unset = no mode sent; tool-approval
-requests that reach the client are denied).
+Tool approvals are automatic (DESIGN.md). Optional: `PORCH_CHAT_PERMISSION_MODE`
+(`acceptEdits`, `standard`, `strict`) opts in to a stricter session, in which
+tool-approval requests that reach the client are denied.
 
-Keys: `Enter` send · `Shift-Enter` newline (`Ctrl-J` where the terminal lacks the kitty keyboard protocol) · `Tab` threads/composer ·
+The flake is how this repo is packaged and launched. Its launcher runs as the
+`puck` account (sudo asks from any other), which owns the settings and token.
+
+Keys: `Enter` send · `Shift-Enter` newline (`Ctrl-J` where the terminal lacks the kitty keyboard protocol) · `Esc` stop the reply · `Tab` threads/composer ·
 `Ctrl-N` new thread (first message creates it) · `Ctrl-O` load older ·
 sidebar `r` rename, `a` archive · `PgUp`/`PgDn` scroll · `Ctrl-R` reconnect ·
 `Ctrl-C` quit.

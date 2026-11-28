@@ -10,7 +10,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use crate::state::{choose_initial, now_ms, LocalState, PendingCreate, Registry};
+use crate::lease::Lease;
+use crate::state::{choose_initial, LocalState, PendingCreate, Registry};
 use crate::transcript::{Accumulator, Kind, Row, SdkMsg, ToolStatus};
 use crate::worker::{Cmd, Event, Thread, Usage};
 
@@ -42,11 +43,24 @@ enum Conn {
     Offline,
 }
 
+/// A draft waiting for its new thread; it may only go to that thread.
+struct FirstSend {
+    text: String,
+    otid: String,
+    target: Option<String>,
+}
+
+impl FirstSend {
+    fn new(text: String) -> FirstSend {
+        FirstSend { text, otid: new_otid(), target: None }
+    }
+}
+
 pub struct App {
     tx: Sender<Cmd>,
     registry: Registry,
     state: LocalState,
-    state_path: std::path::PathBuf,
+    state_path: Option<std::path::PathBuf>,
     threads: Vec<Thread>,
     list: ListState,
     focus: Focus,
@@ -56,6 +70,25 @@ pub struct App {
     acc: Accumulator,
     attempt_mark: usize,
     composer: String,
+    /// Byte offset of the caret in `composer`.
+    cursor: usize,
+    /// Explicit new-thread mode (Ctrl-N, or no pin configured). `current ==
+    /// None` alone also means "the catalog has not answered yet".
+    new_thread_mode: bool,
+    /// A turn this client did not start (or lost track of on a reconnect) is
+    /// running in the open thread, per the server's loop status.
+    attached: bool,
+    /// A turn we only partly saw ran here: history is reloaded once it ends.
+    reconcile: bool,
+    /// The attached turn is one we sent before a reconnect. Our connection is
+    /// what keeps it alive on the server: leaving the thread would stop it.
+    reattached: bool,
+    /// First Ctrl-C with a draft or a running reply asks for a second one.
+    quit_armed: bool,
+    /// The message just handed to the worker, until it is known to be on the wire.
+    in_flight: Option<(String, String)>,
+    /// Transcript height at the last draw; `None` = do not anchor.
+    last_total: Option<usize>,
     turn_running: bool,
     can_send: bool,
     has_more: bool,
@@ -67,7 +100,11 @@ pub struct App {
     creating: bool,
     resolving: bool,
     /// The draft (and its otid) waiting for its new thread to open.
-    first_send: Option<(String, String)>,
+    first_send: Option<FirstSend>,
+    /// This instance's recorded creation, and the lock that marks it owned.
+    intent: Option<PendingCreate>,
+    intent_lease: Option<Lease>,
+    abandoned_checked: bool,
     /// Created on the server but not yet saved to local state.
     unregistered_id: Option<String>,
     conn: Conn,
@@ -85,7 +122,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(tx: Sender<Cmd>, registry: Registry, state: LocalState, state_path: std::path::PathBuf) -> App {
+    pub fn new(tx: Sender<Cmd>, registry: Registry, state: LocalState, state_path: Option<std::path::PathBuf>) -> App {
+        let initial_open_done = state_path.is_none();
         App {
             tx,
             registry,
@@ -96,10 +134,18 @@ impl App {
             focus: Focus::Composer,
             current: None,
             gen: 0,
-            initial_open_done: false,
+            initial_open_done,
             acc: Accumulator::default(),
             attempt_mark: 0,
             composer: String::new(),
+            cursor: 0,
+            new_thread_mode: false,
+            attached: false,
+            reconcile: false,
+            reattached: false,
+            quit_armed: false,
+            in_flight: None,
+            last_total: None,
             turn_running: false,
             can_send: false,
             has_more: false,
@@ -109,6 +155,9 @@ impl App {
             creating: false,
             resolving: false,
             first_send: None,
+            intent: None,
+            intent_lease: None,
+            abandoned_checked: false,
             unregistered_id: None,
             conn: Conn::Connecting,
             loop_status: None,
@@ -126,13 +175,87 @@ impl App {
         let _ = self.tx.send(Cmd::Catalog);
     }
 
-    // Headless driver hooks (spike verification).
-    pub fn skip_initial_open(&mut self) {
-        self.initial_open_done = true;
+    fn begin_intent(&mut self, title: String) -> Result<(), String> {
+        let intent = PendingCreate::new(title);
+        if let Some(path) = &self.state_path {
+            // Lock first: a recorded intent without its lock reads as abandoned.
+            let lease = crate::lease::acquire(&crate::lease::lock_dir(path), &intent.lease_name()).map_err(|e| e.to_string())?;
+            if let Err(e) = LocalState::add_intent(path, &intent) {
+                crate::lease::discard(&crate::lease::lock_dir(path), &intent.lease_name(), lease);
+                return Err(e.kind().to_string());
+            }
+            self.intent_lease = Some(lease);
+        }
+        self.intent = Some(intent);
+        Ok(())
     }
+
+    /// Settle the recorded intent: it comes off disk before its lock goes.
+    fn end_intent(&mut self) -> std::io::Result<()> {
+        if let (Some(path), Some(intent)) = (&self.state_path, &self.intent) {
+            LocalState::clear_intent(path, &intent.id)?;
+        }
+        self.drop_intent();
+        Ok(())
+    }
+
+    fn drop_intent(&mut self) {
+        let intent = self.intent.take();
+        if let (Some(path), Some(intent), Some(lease)) = (&self.state_path, intent, self.intent_lease.take()) {
+            crate::lease::discard(&crate::lease::lock_dir(path), &intent.lease_name(), lease);
+        }
+    }
+
+    /// Take over an intent whose owner is gone. A live instance holds its own.
+    fn claim_abandoned(&mut self) {
+        let Some(path) = self.state_path.clone().filter(|_| self.intent.is_none()) else { return };
+        let dir = crate::lease::lock_dir(&path);
+        for intent in LocalState::load(&path).pending_creates {
+            let Ok(lease) = crate::lease::acquire(&dir, &intent.lease_name()) else { continue };
+            // Its owner may have settled it between our read and the lock.
+            if LocalState::load(&path).pending_creates.contains(&intent) {
+                self.intent = Some(intent);
+                self.intent_lease = Some(lease);
+                return;
+            }
+            crate::lease::discard(&dir, &intent.lease_name(), lease);
+        }
+    }
+
+    /// Resolve creates left uncertain by earlier runs, one at a time.
+    fn recover_abandoned(&mut self) {
+        if self.creating || self.resolving || self.intent.is_some() {
+            return;
+        }
+        self.claim_abandoned();
+        self.resolve();
+    }
+
+    fn resolve(&mut self) {
+        if let Some(intent) = self.intent.clone() {
+            self.resolving = true;
+            let _ = self.tx.send(Cmd::ResolveCreate { intent });
+        }
+    }
+
+    /// Reload history after a turn we only partly saw. A page already on its
+    /// way may predate the end of that turn, so it does not count.
+    fn try_reconcile(&mut self) {
+        if self.reconcile && !self.attached && self.can_send && !self.loading_history {
+            self.reconcile = false;
+            self.loading_history = true;
+            let _ = self.tx.send(Cmd::LoadOlder { gen: self.gen, limit: self.history_limit });
+        }
+    }
+
+    // Headless driver hooks (spike verification).
     pub fn submit(&mut self, text: &str) {
-        self.composer = text.to_string();
+        self.set_composer(text.to_string());
         self.send();
+    }
+    #[cfg(test)]
+    pub fn start_in(&mut self, id: &str) {
+        self.open(id.to_string());
     }
     pub fn replying(&self) -> bool {
         self.turn_running
@@ -156,23 +279,39 @@ impl App {
         self.composer.is_empty()
     }
     pub fn pending_create_recorded(&self) -> bool {
-        self.state.pending_create.is_some()
+        self.intent.is_some()
     }
     pub fn is_registered(&self, id: &str) -> bool {
-        self.state.created_conversation_ids.iter().any(|c| c == id) && self.state.pending_create.is_none()
+        self.state.created_conversation_ids.iter().any(|c| c == id) && self.intent.is_none()
+    }
+
+    fn set_composer(&mut self, s: String) {
+        self.cursor = s.len();
+        self.composer = s;
+    }
+
+    /// Clear the composer only if it still holds what was sent; text typed
+    /// while a thread was being created is not thrown away.
+    fn clear_sent(&mut self, sent: &str) {
+        if self.composer.trim() == sent {
+            self.set_composer(String::new());
+        }
     }
 
     fn open(&mut self, id: String) {
-        if self.turn_running {
+        if self.turn_running || (self.reattached && self.current.as_deref() != Some(id.as_str())) {
             self.note("a reply is in progress; switch threads when it finishes", true);
             return;
         }
         self.gen += 1;
+        self.loading_history = false; // outstanding history belongs to the old generation
         if self.current.as_deref() != Some(id.as_str()) {
             // Another thread: its tokens are not this thread's.
             self.turn_usage = None;
         }
         self.current = Some(id.clone());
+        self.new_thread_mode = false;
+        self.attached = false;
         // The accumulator is reset when the page arrives (Opened), so a failed
         // reopen keeps the visible transcript.
         self.can_send = false;
@@ -201,19 +340,19 @@ impl App {
                             self.note("no porch pin configured: your first message creates a thread", false);
                         }
                     }
-                    // A create left uncertain by an earlier run: resolve it now so
-                    // it is found before anything is created again.
-                    if let Some(intent) = self.state.pending_create.clone() {
-                        if !self.resolving {
-                            self.resolving = true;
-                            let _ = self.tx.send(Cmd::ResolveCreate { intent });
-                        }
-                    }
+                }
+                // A create left uncertain by an earlier run: resolve it now so
+                // it is found before anything is created again.
+                if !self.abandoned_checked {
+                    self.abandoned_checked = true;
+                    self.recover_abandoned();
                 }
                 self.sync_selection();
             }
             Event::Catalog(Err(e)) => {
-                self.conn = Conn::Offline;
+                if !self.can_send {
+                    self.conn = Conn::Offline;
+                }
                 self.note(format!("thread list: {e} — Ctrl-R to retry"), true);
             }
             Event::Opening { gen } if gen == self.gen => self.conn = Conn::Connecting,
@@ -227,19 +366,28 @@ impl App {
                 self.loading_history = false;
                 self.acc.reset();
                 self.scroll_back = 0;
+                self.last_total = None;
                 self.acc.rebase(&messages, true);
+                self.attempt_mark = self.acc.len(); // the old mark was for other rows
+                // A turn can finish on the old socket during replacement.
+                // Its events are fenced out, so still reload after replayed idle.
+                self.reconcile = self.reattached;
                 self.can_send = true;
-                self.state.last_conversation_id = Some(conversation_id);
-                if let Err(e) = self.state.save(&self.state_path) {
+                let saved = self.state_path.as_deref().map_or(Ok(()), |path| {
+                    self.state.remember_open(path, &conversation_id)
+                });
+                if let Err(e) = saved {
                     self.note(format!("could not save last thread: {}", e.kind()), true);
                 } else {
                     self.notice = None;
                 }
                 self.sync_selection();
-                if let Some((text, otid)) = self.first_send.take() {
+                if let Some(f) = self.first_send.take() {
                     // The new thread is created, registered and open: send now.
-                    self.composer.clear();
-                    self.send_existing(text, otid);
+                    // Any other thread opening just leaves the draft in place.
+                    if f.target.as_deref() == Some(conversation_id.as_str()) {
+                        self.send_existing(f.text, f.otid);
+                    }
                 }
             }
             Event::Created(Ok(id)) => {
@@ -250,14 +398,11 @@ impl App {
                 self.creating = false;
                 if f.uncertain {
                     // It may exist: keep the intent and resolve before any retry.
-                    self.resolving = true;
-                    if let Some(intent) = self.state.pending_create.clone() {
-                        let _ = self.tx.send(Cmd::ResolveCreate { intent });
-                    }
+                    self.resolve();
                     self.note(format!("thread creation outcome unknown ({}); checking the catalog — draft kept", f.error), true);
                 } else {
-                    self.state.pending_create = None;
-                    let _ = self.state.save(&self.state_path);
+                    // If this fails the intent stays and the next Enter resolves it.
+                    let _ = self.end_intent();
                     self.first_send = None;
                     self.note(format!("could not create the thread: {} — draft kept", f.error), true);
                 }
@@ -270,12 +415,12 @@ impl App {
                         self.register_created(id);
                     }
                     Ok(None) => {
-                        self.state.pending_create = None;
-                        let _ = self.state.save(&self.state_path);
                         let pending = self.first_send.take();
-                        if let Some((text, _)) = pending {
+                        if let Err(e) = self.end_intent() {
+                            self.note(format!("cannot update local state ({}); draft kept", e.kind()), true);
+                        } else if let Some(f) = pending {
                             // Settled: it was never created, so a create is safe now.
-                            self.first_send_create(text);
+                            self.first_send_create(f.text);
                         } else {
                             self.note("the earlier thread creation did not go through", false);
                         }
@@ -285,9 +430,28 @@ impl App {
                         self.note(format!("could not resolve the earlier thread creation: {e} — press Enter to check again (draft kept)"), true);
                     }
                 }
+                if self.first_send.is_none() {
+                    self.recover_abandoned();
+                }
             }
-            Event::OpenFailed { gen, error } if gen == self.gen => {
+            Event::OpenFailed { gen, error, kept: Some(busy) } if gen == self.gen => {
+                // Still on the previous connection. Events it sent under the
+                // old generation were dropped, so the worker says where it is.
+                self.conn = Conn::Online;
+                self.can_send = true;
+                self.usage_stale = false;
+                self.attached = busy;
+                self.reattached &= busy;
+                self.reconcile = true;
+                if !busy {
+                    self.loop_status = Some("WAITING_ON_INPUT".into());
+                    self.try_reconcile();
+                }
+                self.note(format!("reconnect failed: {error} — still on the previous connection (Ctrl-R to retry)"), true);
+            }
+            Event::OpenFailed { gen, error, .. } if gen == self.gen => {
                 self.first_send = None;
+                self.reattached = false; // both sockets are gone
                 self.conn = Conn::Offline;
                 self.can_send = false;
                 self.note(format!("open failed: {error} — Ctrl-R to retry (draft kept)"), true);
@@ -302,12 +466,28 @@ impl App {
                 _ => self.acc.apply(&msg),
             },
             Event::Usage { gen, usage } if gen == self.gen => self.turn_usage = Some(usage),
-            Event::LoopStatus { gen, status } if gen == self.gen => self.loop_status = Some(status),
+            Event::LoopStatus { gen, status } if gen == self.gen => {
+                let busy = crate::worker::loop_busy(&status);
+                if !self.turn_running {
+                    self.attached = busy;
+                    self.reconcile |= busy;
+                    if status == "WAITING_ON_INPUT" {
+                        self.reattached = false;
+                        // The turn we only partly saw is over: fold in the record.
+                        self.try_reconcile();
+                    }
+                }
+                self.loop_status = Some(status);
+            }
+
             Event::TurnDone { gen, success, stop_reason, detail } if gen == self.gen => {
+                self.in_flight = None;
                 self.turn_running = false;
                 self.acc.settle(self.attempt_mark, success);
                 if success {
                     self.notice = None;
+                } else if matches!(stop_reason.as_deref(), Some("interrupted" | "cancelled" | "canceled")) {
+                    self.note("reply stopped", false);
                 } else {
                     let why = detail.or(stop_reason).unwrap_or_else(|| "error".into());
                     self.note(format!("turn failed: {why}"), true);
@@ -317,9 +497,21 @@ impl App {
             }
             Event::SendFailed { gen, error } if gen == self.gen => {
                 self.turn_running = false;
-                self.note(format!("send failed: {error}"), true);
+                // Nothing was accepted: take the optimistic row back and return
+                // the text to the composer (never resent automatically).
+                if let Some((text, otid)) = self.in_flight.take() {
+                    self.acc.remove_user(&otid);
+                    let draft = if self.composer.trim().is_empty() { text } else { format!("{text}\n{}", self.composer) };
+                    self.set_composer(draft);
+                }
+                self.note(format!("send failed: {error} (draft kept)"), true);
             }
             Event::Disconnected { gen, error } if gen == self.gen => {
+                self.in_flight = None; // outcome unknown: history decides
+                self.attached = false;
+                self.reattached = false;
+                self.reconcile = false; // the reopen reloads
+                self.loading_history = false;
                 self.conn = Conn::Offline;
                 self.can_send = false;
                 self.usage_stale = true;
@@ -339,11 +531,20 @@ impl App {
                         // applied in order on this thread, so a stale page cannot
                         // drop newer live fragments.
                         self.acc.rebase(&messages, true);
+                        self.last_total = None;
+                        if self.turn_running {
+                            // Older rows shifted ours: the attempt starts after its message.
+                            let otid = self.in_flight.as_ref().map(|f| f.1.as_str());
+                            self.attempt_mark = otid.and_then(|o| self.acc.after_user(o)).unwrap_or(self.acc.len());
+                        }
                         self.history_limit = limit;
                         self.has_more = has_more;
                         self.notice = None;
                     }
-                    Err(e) => self.note(format!("load older failed: {e}"), true),
+                    Err(e) => self.note(format!("loading history failed: {e} — Ctrl-R reloads"), true),
+                }
+                if self.loop_status.as_deref() == Some("WAITING_ON_INPUT") {
+                    self.try_reconcile();
                 }
             }
             Event::Renamed(Ok((id, title))) => {
@@ -384,7 +585,13 @@ impl App {
             return;
         }
         if self.current.is_none() {
-            self.first_send_create(text);
+            if self.new_thread_mode && self.initial_open_done {
+                self.first_send_create(text);
+            } else {
+                // Still resuming (or the thread list failed): never turn that
+                // into a new thread.
+                self.note("not connected to a thread yet — draft kept; Ctrl-R retries", true);
+            }
             return;
         }
         self.send_existing(text, new_otid());
@@ -392,12 +599,16 @@ impl App {
 
     /// Ctrl-N: no conversation selected; the first send creates one.
     pub fn new_thread(&mut self) {
-        if self.turn_running || self.creating || self.resolving {
+        if self.turn_running || self.reattached || self.creating || self.resolving || self.first_send.is_some() {
             self.note("wait for the current reply or creation to finish", true);
             return;
         }
+        self.initial_open_done = true;
         self.gen += 1;
         self.current = None;
+        self.new_thread_mode = true;
+        self.attached = false;
+        self.last_total = None;
         self.acc.reset();
         self.has_more = false;
         self.turn_usage = None;
@@ -417,27 +628,25 @@ impl App {
             return;
         }
         if let Some(id) = self.unregistered_id.take() {
-            self.first_send = Some((text, new_otid()));
+            self.first_send = Some(FirstSend::new(text));
             self.register_created(id);
             return;
         }
-        if let Some(intent) = self.state.pending_create.clone() {
+        self.claim_abandoned();
+        if self.intent.is_some() {
             // An earlier create is unresolved: settle it before creating again.
-            self.resolving = true;
-            self.first_send = Some((text, new_otid()));
+            self.first_send = Some(FirstSend::new(text));
             self.note("checking whether the earlier thread creation went through…", false);
-            let _ = self.tx.send(Cmd::ResolveCreate { intent });
+            self.resolve();
             return;
         }
         let title = title_from_draft(&text);
-        self.state.pending_create = Some(PendingCreate { title: title.clone(), started_at_ms: now_ms() });
-        if let Err(e) = self.state.save(&self.state_path) {
-            self.state.pending_create = None;
-            self.note(format!("cannot record the new thread locally ({}); draft kept", e.kind()), true);
+        if let Err(e) = self.begin_intent(title.clone()) {
+            self.note(format!("cannot record the new thread locally ({e}); draft kept"), true);
             return;
         }
         self.creating = true;
-        self.first_send = Some((text, new_otid()));
+        self.first_send = Some(FirstSend::new(text));
         self.note("creating thread…", false);
         let _ = self.tx.send(Cmd::Create { summary: title });
     }
@@ -445,28 +654,31 @@ impl App {
     /// Register a created thread in local state, then open it; the pending
     /// first send goes out on `Opened`.
     fn register_created(&mut self, id: String) {
-        let intent = self.state.pending_create.take();
-        let was_member = self.state.created_conversation_ids.contains(&id);
-        if !was_member {
-            self.state.created_conversation_ids.push(id.clone());
-        }
-        if let Err(e) = self.state.save(&self.state_path) {
+        let intent_id = self.intent.as_ref().map(|p| p.id.clone());
+        let saved = match &self.state_path {
+            Some(path) => self.state.register(path, &id, intent_id.as_deref()),
+            None => {
+                self.state.add_created(std::slice::from_ref(&id));
+                Ok(())
+            }
+        };
+        if let Err(e) = saved {
             // Registration cannot finish: keep the draft, do not send; the next
             // Enter retries registering this id (never a second create).
-            self.state.pending_create = intent;
-            if !was_member {
-                self.state.created_conversation_ids.retain(|c| c != &id);
-            }
             self.unregistered_id = Some(id.clone());
             self.first_send = None;
             self.note(format!("created {id} but could not register it ({}); draft kept", e.kind()), true);
             return;
         }
+        self.drop_intent();
         if !self.registry.threads.contains(&id) {
             self.registry.threads.push(id.clone());
         }
         let _ = self.tx.send(Cmd::Catalog);
-        self.open(id);
+        if let Some(f) = self.first_send.as_mut() {
+            f.target = Some(id.clone());
+            self.open(id);
+        }
     }
 
     fn send_existing(&mut self, text: String, otid: String) {
@@ -478,12 +690,17 @@ impl App {
             self.note("a reply is already in progress", true);
             return;
         }
+        if self.attached {
+            self.note("a reply is already in progress in this thread; send when it finishes (draft kept)", true);
+            return;
+        }
+        self.in_flight = Some((text.clone(), otid.clone()));
         self.acc.add_user(&text, &otid);
         self.attempt_mark = self.acc.len();
         self.turn_running = true;
         self.turn_usage = None;
         self.scroll_back = 0;
-        self.composer.clear();
+        self.clear_sent(&text);
         let _ = self.tx.send(Cmd::Send { gen: self.gen, text, otid });
     }
 
@@ -527,21 +744,135 @@ impl App {
         }
     }
 
+    /// Bracketed paste: text only, never a submit.
+    pub fn on_paste(&mut self, s: &str) {
+        self.quit_armed = false;
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        match &mut self.prompt {
+            Some(Prompt::Rename { buf, .. }) => buf.push_str(&s.replace('\n', " ")),
+            Some(Prompt::Archive { .. }) => {}
+            None => {
+                self.focus = Focus::Composer;
+                self.insert(&s);
+            }
+        }
+    }
+
+    fn insert(&mut self, s: &str) {
+        self.composer.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    fn prev_char(&self) -> usize {
+        self.composer[..self.cursor].char_indices().last().map(|(i, _)| i).unwrap_or(0)
+    }
+
+    fn line_start(&self) -> usize {
+        self.composer[..self.cursor].rfind('\n').map(|i| i + 1).unwrap_or(0)
+    }
+
+    fn line_end(&self) -> usize {
+        self.composer[self.cursor..].find('\n').map(|i| self.cursor + i).unwrap_or(self.composer.len())
+    }
+
+    /// Move to the same column (in characters) of a line starting at `start`.
+    fn to_column(&mut self, start: usize, col: usize) {
+        let line = self.composer[start..].split('\n').next().unwrap_or("");
+        self.cursor = start + line.char_indices().nth(col).map(|(i, _)| i).unwrap_or(line.len());
+    }
+
+    fn delete_to(&mut self, from: usize) {
+        self.composer.replace_range(from..self.cursor, "");
+        self.cursor = from;
+    }
+
+    fn on_composer_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match (k.code, ctrl) {
+            // Shift-Enter is the newline (Alt-Enter belongs to the compositor);
+            // Ctrl-J is the same for terminals without the kitty keyboard
+            // protocol, where Shift-Enter arrives as a bare Enter.
+            (KeyCode::Enter, _) if k.modifiers == KeyModifiers::SHIFT => self.insert("\n"),
+            (KeyCode::Char('j'), true) => self.insert("\n"),
+            // Any other modified Enter (Alt, Ctrl, Super) does nothing: never
+            // a send the user did not mean.
+            (KeyCode::Enter, _) if !k.modifiers.is_empty() => {}
+            (KeyCode::Enter, _) => self.send(),
+            (KeyCode::Backspace, _) => self.delete_to(self.prev_char()),
+            (KeyCode::Delete, _) => {
+                if let Some(c) = self.composer[self.cursor..].chars().next() {
+                    self.composer.replace_range(self.cursor..self.cursor + c.len_utf8(), "");
+                }
+            }
+            (KeyCode::Left, _) => self.cursor = self.prev_char(),
+            (KeyCode::Right, _) => {
+                if let Some(c) = self.composer[self.cursor..].chars().next() {
+                    self.cursor += c.len_utf8();
+                }
+            }
+            (KeyCode::Home, _) | (KeyCode::Char('a'), true) => self.cursor = self.line_start(),
+            (KeyCode::End, _) | (KeyCode::Char('e'), true) => self.cursor = self.line_end(),
+            (KeyCode::Up, _) => {
+                let start = self.line_start();
+                if start > 0 {
+                    let col = self.composer[start..self.cursor].chars().count();
+                    let prev = self.composer[..start - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                    self.to_column(prev, col);
+                }
+            }
+            (KeyCode::Down, _) => {
+                let end = self.line_end();
+                if end < self.composer.len() {
+                    let col = self.composer[self.line_start()..self.cursor].chars().count();
+                    self.to_column(end + 1, col);
+                }
+            }
+            (KeyCode::Char('u'), true) => self.delete_to(self.line_start()),
+            (KeyCode::Char('w'), true) => {
+                let head = self.composer[..self.cursor].trim_end();
+                let from = head.rfind(char::is_whitespace).map(|i| i + head[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(0);
+                self.delete_to(from);
+            }
+            (KeyCode::Char(c), false) => self.insert(c.encode_utf8(&mut [0; 4])),
+            _ => {}
+        }
+    }
+
     pub fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if !(ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q'))) {
+            self.quit_armed = false;
+        }
         if self.prompt.is_some() && !(ctrl && matches!(k.code, KeyCode::Char('c'))) {
             self.on_prompt_key(k);
             return;
         }
         match (k.code, ctrl) {
-            (KeyCode::Char('c') | KeyCode::Char('q'), true) => self.quit = true,
+            (KeyCode::Char('c') | KeyCode::Char('q'), true) => {
+                if self.quit_armed || (self.composer.trim().is_empty() && !self.turn_running && !self.reattached) {
+                    self.quit = true;
+                } else {
+                    self.quit_armed = true;
+                    self.note(if self.turn_running || self.reattached { "a reply is running and quitting stops it — Esc stops, Ctrl-C again quits" } else { "unsent draft — Ctrl-C again quits" }, true);
+                }
+            }
+
             (KeyCode::Char('o'), true) => self.load_older(),
             (KeyCode::Char('n'), true) => self.new_thread(),
             (KeyCode::Char('r'), true) => {
-                let _ = self.tx.send(Cmd::Catalog);
                 if let Some(id) = self.current.clone() {
+                    // Also the way out of a turn whose end never arrived. The
+                    // replayed loop status re-gates sending if it still runs.
+                    self.reattached |= self.turn_running;
+                    self.turn_running = false;
+                    self.in_flight = None;
                     self.open(id);
                 }
+                let _ = self.tx.send(Cmd::Catalog);
+            }
+            (KeyCode::Esc, _) if self.turn_running || self.reattached => {
+                self.note("stopping…", false);
+                let _ = self.tx.send(Cmd::Interrupt { gen: self.gen });
             }
             (KeyCode::Tab, _) | (KeyCode::BackTab, _) => {
                 self.focus = if self.focus == Focus::Sidebar { Focus::Composer } else { Focus::Sidebar };
@@ -549,6 +880,9 @@ impl App {
             (KeyCode::PageUp, _) => self.scroll_back += 10,
             (KeyCode::PageDown, _) => self.scroll_back = self.scroll_back.saturating_sub(10),
             (KeyCode::End, true) => self.scroll_back = 0,
+            (KeyCode::Enter | KeyCode::Char('a'), _) if self.focus == Focus::Sidebar && self.first_send.is_some() => {
+                self.note("wait for the new thread to open — draft kept", true);
+            }
             _ if self.focus == Focus::Sidebar => match k.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     let i = self.list.selected().unwrap_or(0).saturating_sub(1);
@@ -582,20 +916,7 @@ impl App {
                 }
                 _ => {}
             },
-            // Shift-Enter is the newline (Alt-Enter belongs to the compositor);
-            // Ctrl-J is the same for terminals without the kitty keyboard
-            // protocol, where Shift-Enter arrives as a bare Enter.
-            (KeyCode::Enter, _) if k.modifiers == KeyModifiers::SHIFT => self.composer.push('\n'),
-            (KeyCode::Char('j'), true) => self.composer.push('\n'),
-            // Any other modified Enter (Alt, Ctrl, Super) does nothing: never
-            // a send the user did not mean.
-            (KeyCode::Enter, _) if !k.modifiers.is_empty() => {}
-            (KeyCode::Enter, _) => self.send(),
-            (KeyCode::Backspace, _) => {
-                self.composer.pop();
-            }
-            (KeyCode::Char(c), false) => self.composer.push(c),
-            _ => {}
+            _ => self.on_composer_key(k),
         }
     }
 
@@ -618,7 +939,10 @@ impl App {
         // Height follows the wrapped rows (not the logical lines), so text
         // past the box width stays visible as it is typed.
         let view = self.composer_view();
-        let layout = composer_layout(&view.0, cols[1].width as usize);
+        // Prompts are append-only, so their caret is at the end of the shown
+        // text; the composer's caret is the editing cursor.
+        let caret_at = if self.prompt.is_some() { view.0.len() } else { self.cursor };
+        let layout = composer_layout(&view.0, caret_at, cols[1].width as usize);
         let composer_h = layout.lines.len().clamp(1, COMPOSER_MAX_ROWS) as u16 + 2;
         let main = Layout::default()
             .direction(Direction::Vertical)
@@ -684,10 +1008,10 @@ impl App {
                         Some(o) if !o.is_empty() => serde_json::to_string(input).unwrap_or_default(),
                         _ => raw_arguments.clone().unwrap_or_default(),
                     };
-                    let head = format!("{glyph} {tool_name} {}", one_line(&args, width.saturating_sub(tool_name.len() + 4)));
+                    let head = format!("{glyph} {tool_name} {}", one_line(preview(&args), width.saturating_sub(tool_name.len() + 4)));
                     out.push(Line::styled(head, Style::default().fg(color)));
                     if let Some((content, _)) = result {
-                        let first = one_line(&crate::transcript::strip_injected(content), width.saturating_sub(6));
+                        let first = one_line(&crate::transcript::strip_injected(preview(content)), width.saturating_sub(6));
                         if !first.is_empty() {
                             out.push(Line::styled(format!("    → {first}"), Style::default().fg(DIM)));
                         }
@@ -695,7 +1019,7 @@ impl App {
                 }
             }
         }
-        if self.turn_running {
+        if self.turn_running || self.attached {
             out.push(Line::styled("  …".to_string(), Style::default().fg(AMBER)));
         }
         out
@@ -704,6 +1028,12 @@ impl App {
     fn draw_transcript(&mut self, f: &mut Frame, r: Rect) {
         let lines = self.transcript_lines(r.width as usize);
         let h = r.height as usize;
+        // Reading back: new lines at the bottom do not move the view. (Older
+        // pages are prepended; they reset the anchor and need no correction.)
+        if let (Some(prev), true) = (self.last_total, self.scroll_back > 0) {
+            self.scroll_back += lines.len().saturating_sub(prev);
+        }
+        self.last_total = Some(lines.len());
         let max_back = lines.len().saturating_sub(h);
         self.scroll_back = self.scroll_back.min(max_back);
         let start = lines.len().saturating_sub(h + self.scroll_back);
@@ -716,10 +1046,16 @@ impl App {
     fn composer_view(&self) -> (String, String, Color, bool) {
         let border = if self.focus == Focus::Composer { AMBER } else { CHARCOAL3 };
         let title = if self.turn_running {
-            " puck is replying… "
+            " puck is replying… · Esc stops "
+        } else if self.reattached {
+            " puck is replying… · Esc stops "
+        } else if self.attached {
+            " a reply is running in this thread "
         } else if self.creating || self.resolving {
             " creating thread… (draft kept) "
-        } else if self.current.is_none() {
+        } else if self.current.is_none() && self.conn == Conn::Connecting && !self.new_thread_mode {
+            " connecting… "
+        } else if self.new_thread_mode || self.current.is_none() {
             " new thread · Enter creates it and sends · Shift-Enter newline · Tab threads "
         } else if self.can_send {
             " message · Enter send · Shift-Enter newline · Tab threads · Ctrl-O older · Ctrl-N new "
@@ -884,24 +1220,117 @@ fn one_line(s: &str, max: usize) -> String {
     out
 }
 
-/// Word wrap by display width, preserving explicit newlines.
+/// Enough of a tool payload for a one-line preview; results can be megabytes
+/// and every frame would otherwise scan all of them.
+fn preview(s: &str) -> &str {
+    let mut end = s.len().min(4096);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Soft-wrap composer text to `width` display columns. Unlike `wrap` (used
+/// for the transcript) it keeps every character, spaces included, so the
+/// cursor moves on every keystroke: words move whole to the next row when
+/// they fit there, longer words and runs of spaces break by character, and
+/// wide characters never straddle the edge. Explicit newlines start rows.
+/// When the text exactly fills its last row the cursor sits at the start of
+/// a fresh row, never past the right edge.
+///
+/// `cursor` is the caret's byte offset in `text` (the end of the text for an
+/// append-only caller): the returned cell is where that offset lands in the
+/// wrapped rows, computed in the same pass so rows and cursor always agree.
+pub fn composer_layout(text: &str, cursor: usize, width: usize) -> ComposerLayout {
+    let width = width.max(1);
+    let cursor = cursor.min(text.len());
+    let mut lines: Vec<String> = Vec::new();
+    let mut caret = (0usize, 0usize);
+    let mut caret_set = cursor == 0;
+    let mut off = 0usize; // byte offset in `text` of the next character
+    for para in text.split('\n') {
+        // The caret at the start of a paragraph: on the fresh row it begins.
+        if !caret_set && cursor <= off {
+            caret = (lines.len(), 0);
+            caret_set = true;
+        }
+        let mut line = String::new();
+        let mut lw = 0usize;
+        let mut rest = para;
+        while !rest.is_empty() {
+            let space = rest.starts_with(' ');
+            let end = rest.find(|c: char| (c == ' ') != space).unwrap_or(rest.len());
+            let (token, tail) = rest.split_at(end);
+            rest = tail;
+            let tw: usize = token.chars().map(|c| c.width().unwrap_or(0)).sum();
+            if !space && lw > 0 && lw + tw > width && tw <= width {
+                lines.push(std::mem::take(&mut line));
+                lw = 0;
+            }
+            for ch in token.chars() {
+                let cw = ch.width().unwrap_or(0);
+                if lw > 0 && lw + cw > width {
+                    lines.push(std::mem::take(&mut line));
+                    lw = 0;
+                }
+                // The caret before this character: on the row being built, at
+                // its display width so far. The row being built has index
+                // `lines.len()` until it is pushed.
+                if !caret_set && cursor <= off {
+                    caret = (lines.len(), lw);
+                    caret_set = true;
+                }
+                line.push(ch);
+                lw += cw;
+                off += ch.len_utf8();
+            }
+        }
+        // The caret at the end of a paragraph: end of its last row.
+        if !caret_set && cursor <= off {
+            caret = (lines.len(), lw);
+            caret_set = true;
+        }
+        lines.push(line);
+        off += 1; // the '\n' (one past the end after the last paragraph)
+    }
+    let row = lines.len() - 1;
+    let col: usize = lines[row].chars().map(|c| c.width().unwrap_or(0)).sum();
+    if col >= width {
+        lines.push(String::new());
+        if caret == (row, col) {
+            caret = (row + 1, 0);
+        }
+    }
+    ComposerLayout { lines, cursor: caret }
+}
+
+/// Word wrap by display width, preserving explicit newlines. Tabs become
+/// spaces (the terminal buffer drops them, flattening indented code).
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let text = &text.replace('\t', "    ");
     let width = width.max(8);
     let mut out = Vec::new();
     for para in text.split('\n') {
-        let mut line = String::new();
-        let mut lw = 0;
-        for word in para.split(' ') {
+        // Leading spaces are content (code, nested lists); continuation lines
+        // start at the margin.
+        let body = para.trim_start_matches(' ');
+        let indent = (para.len() - body.len()).min(width / 2);
+        let mut line = " ".repeat(indent);
+        let mut lw = indent;
+        let mut fresh = true; // nothing but indent on this line yet
+        for word in body.split(' ') {
             let ww: usize = word.chars().map(|c| c.width().unwrap_or(0)).sum();
-            if lw > 0 && lw + 1 + ww > width {
+            if !fresh && lw + 1 + ww > width {
                 out.push(std::mem::take(&mut line));
                 lw = 0;
+                fresh = true;
             }
-            if lw > 0 {
+            if !fresh {
                 line.push(' ');
                 lw += 1;
             }
-            if ww > width {
+            fresh = false;
+            if lw + ww > width {
                 for ch in word.chars() {
                     let cw = ch.width().unwrap_or(0);
                     if lw + cw > width {
@@ -924,57 +1353,12 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Text rows the composer grows to before it scrolls.
 const COMPOSER_MAX_ROWS: usize = 6;
 
-/// The composer's soft-wrapped rows and the cursor cell `(row, col)` at the
-/// end of the text, from one pass so they always agree.
+/// The composer's soft-wrapped rows and the caret cell `(row, col)`, from one
+/// pass so they always agree.
 #[derive(Debug, PartialEq)]
 pub struct ComposerLayout {
     pub lines: Vec<String>,
     pub cursor: (usize, usize),
-}
-
-/// Soft-wrap composer text to `width` display columns. Unlike `wrap` (used
-/// for the transcript) it keeps every character, spaces included, so the
-/// cursor moves on every keystroke: words move whole to the next row when
-/// they fit there, longer words and runs of spaces break by character, and
-/// wide characters never straddle the edge. Explicit newlines start rows.
-/// When the text exactly fills its last row the cursor sits at the start of
-/// a fresh row, never past the right edge.
-pub fn composer_layout(text: &str, width: usize) -> ComposerLayout {
-    let width = width.max(1);
-    let mut lines: Vec<String> = Vec::new();
-    for para in text.split('\n') {
-        let mut line = String::new();
-        let mut lw = 0usize;
-        let mut rest = para;
-        while !rest.is_empty() {
-            let space = rest.starts_with(' ');
-            let end = rest.find(|c: char| (c == ' ') != space).unwrap_or(rest.len());
-            let (token, tail) = rest.split_at(end);
-            rest = tail;
-            let tw: usize = token.chars().map(|c| c.width().unwrap_or(0)).sum();
-            if !space && lw > 0 && lw + tw > width && tw <= width {
-                lines.push(std::mem::take(&mut line));
-                lw = 0;
-            }
-            for ch in token.chars() {
-                let cw = ch.width().unwrap_or(0);
-                if lw > 0 && lw + cw > width {
-                    lines.push(std::mem::take(&mut line));
-                    lw = 0;
-                }
-                line.push(ch);
-                lw += cw;
-            }
-        }
-        lines.push(line);
-    }
-    let row = lines.len() - 1;
-    let col: usize = lines[row].chars().map(|c| c.width().unwrap_or(0)).sum();
-    if col >= width {
-        lines.push(String::new());
-        return ComposerLayout { cursor: (row + 1, 0), lines };
-    }
-    ComposerLayout { lines, cursor: (row, col) }
 }
 
 /// A fresh otid (UUID v4 shape) from the OS RNG; matches Puck Chat's
@@ -1040,13 +1424,86 @@ mod tests {
         let path = dir.join("state.json");
         let (tx, rx) = std::sync::mpsc::channel();
         let reg = Registry { pin: Some("local-conv-361".into()), threads: vec![] };
-        let mut app = App::new(tx, reg, LocalState::default(), path.clone());
-        app.skip_initial_open();
+        let mut app = App::new(tx, reg, LocalState::default(), Some(path));
+        app.initial_open_done = true;
         (app, rx, dir)
     }
 
     fn drain(rx: &std::sync::mpsc::Receiver<Cmd>) -> Vec<Cmd> {
         rx.try_iter().collect()
+    }
+
+    #[test]
+    fn headless_turn_leaves_interactive_resume_target_untouched() {
+        let (mut interactive, interactive_rx, dir) = harness("resume");
+        let path = dir.join("state.json");
+        let pin = interactive.registry.pin.clone().unwrap();
+        let remembered = "local-conv-500";
+        interactive.open(remembered.into());
+        interactive.on_event(opened(interactive.gen, remembered));
+        let before = std::fs::read(&path).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut headless = App::new(tx, interactive.registry.clone(), LocalState::default(), None);
+        headless.new_thread();
+        headless.submit("scheduled fixture");
+        headless.on_event(Event::Created(Ok("local-conv-501".into())));
+        headless.on_event(opened(headless.gen, "local-conv-501"));
+        assert!(drain(&rx).iter().any(|cmd| matches!(cmd, Cmd::Send { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut relaunched = App::new(tx, interactive.registry, LocalState::load(&path), Some(path));
+        relaunched.start();
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Catalog]));
+        let thread = |id: &str, pinned| Thread {
+            id: id.into(), title: id.into(), pinned, last_message_at: None,
+        };
+        relaunched.on_event(Event::Catalog(Ok(vec![thread(&pin, true), thread(remembered, false)])));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Open { conversation_id, .. }] if conversation_id == remembered));
+        assert!(matches!(drain(&interactive_rx).as_slice(), [Cmd::Open { .. }]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn opened(gen: u64, id: &str) -> Event {
+        Event::Opened {
+            gen, conversation_id: id.into(), model: None, context_window: None,
+            messages: vec![], has_more: false,
+        }
+    }
+
+    #[test]
+    fn startup_recovery_registers_a_thread_without_selecting_it() {
+        let (mut app, rx, dir) = harness("startup-recovery");
+        app.open("local-conv-361".into());
+        app.on_event(opened(app.gen, "local-conv-361"));
+        drain(&rx);
+        app.on_event(Event::CreateResolved(Ok(Some("local-conv-501".into()))));
+        assert!(app.is_registered("local-conv-501"));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Catalog]));
+        assert_eq!(LocalState::load(&dir.join("state.json")).last_conversation_id.as_deref(), Some("local-conv-361"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn first_send_cannot_be_redirected_from_the_sidebar() {
+        let (mut app, rx, dir) = harness("redirect");
+        let pin = app.registry.pin.clone().unwrap();
+        app.on_event(Event::Catalog(Ok(vec![Thread {
+            id: pin, title: "Pin".into(), pinned: true, last_message_at: None,
+        }])));
+        app.new_thread();
+        app.submit("draft for the new thread");
+        app.on_event(Event::Created(Ok("local-conv-500".into())));
+        let gen = app.gen;
+        drain(&rx);
+
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(drain(&rx).is_empty());
+        app.on_event(opened(gen, "local-conv-500"));
+        assert!(matches!(drain(&rx).as_slice(), [Cmd::Send { gen: sent_gen, .. }] if *sent_gen == gen));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1060,7 +1517,7 @@ mod tests {
         assert!(app.pending_create_recorded(), "intent written before create");
         assert!(!app.composer_empty(), "draft kept until the thread exists");
         // Intent is on disk, not only in memory.
-        assert!(LocalState::load(&dir.join("state.json")).pending_create.is_some());
+        assert!(!LocalState::load(&dir.join("state.json")).pending_creates.is_empty());
 
         app.on_event(Event::Created(Ok("local-conv-500".into())));
         assert!(app.is_registered("local-conv-500"));
@@ -1169,39 +1626,50 @@ mod tests {
 
     #[test]
     fn composer_wraps_and_keeps_every_character() {
-        let l = composer_layout("hello there world", 10);
+        let l = composer_layout("hello there world", 17, 10);
         assert_eq!(l.lines, vec!["hello ", "there ", "world"]);
         assert_eq!(l.cursor, (2, 5));
         // Nothing is dropped: spaces at the edge are kept, so typing one
         // always moves the cursor.
         for text in ["aaaaaaaaaa   b", "a  b   c    d", "word  ", "x\n\ny  z"] {
-            let l = composer_layout(text, 4);
+            let l = composer_layout(text, text.len(), 4);
             assert_eq!(l.lines.concat(), text.replace('\n', ""), "{text:?}");
             assert!(l.lines.iter().all(|s| s.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() <= 4), "{text:?}");
         }
         // Explicit newlines start rows; a trailing newline puts the cursor on
         // the empty row.
-        assert_eq!(composer_layout("a\nb\n", 10), ComposerLayout { lines: vec!["a".into(), "b".into(), "".into()], cursor: (2, 0) });
+        assert_eq!(composer_layout("a\nb\n", 4, 10), ComposerLayout { lines: vec!["a".into(), "b".into(), "".into()], cursor: (2, 0) });
         // A word longer than the row breaks by character.
-        assert_eq!(composer_layout("abcdefghij", 4).lines, vec!["abcd", "efgh", "ij"]);
-        assert_eq!(composer_layout("", 10).cursor, (0, 0));
+        assert_eq!(composer_layout("abcdefghij", 10, 4).lines, vec!["abcd", "efgh", "ij"]);
+        assert_eq!(composer_layout("", 0, 10).cursor, (0, 0));
+        // A caret mid-text lands at its own wrapped cell, not the text's end.
+        let l = composer_layout("hello there world", 8, 10);
+        assert_eq!(l.cursor, (1, 2), "caret before the 'e' of \"there\"");
+        let l = composer_layout("a\nb", 1, 10);
+        assert_eq!(l.cursor, (0, 1), "caret before the newline: end of row 0");
+        let l = composer_layout("a\nb", 2, 10);
+        assert_eq!(l.cursor, (1, 0), "caret after the newline: start of row 1");
     }
 
     #[test]
     fn composer_cursor_never_passes_the_right_edge() {
         // Exactly full: the cursor moves to a fresh row, where the next
         // character will land.
-        let l = composer_layout("abcd", 4);
+        let l = composer_layout("abcd", 4, 4);
         assert_eq!((l.lines.len(), l.cursor), (2, (1, 0)));
-        let l = composer_layout("ab cd", 5);
+        let l = composer_layout("ab cd", 5, 5);
+        assert_eq!(l.cursor, (1, 0));
+        // A caret parked mid-text on a row that then exactly fills: the caret
+        // is at the next row's start, not past the right edge.
+        let l = composer_layout("abcd ", 4, 4);
         assert_eq!(l.cursor, (1, 0));
         // Wide characters never straddle the edge.
-        let l = composer_layout("ab日本", 5);
+        let l = composer_layout("ab日本", 8, 5);
         assert_eq!(l.lines, vec!["ab日", "本"]);
         assert_eq!(l.cursor, (1, 2));
         for n in 0..40 {
             let text = "ab 日本 c".repeat(n);
-            let l = composer_layout(&text, 7);
+            let l = composer_layout(&text, text.len(), 7);
             assert!(l.cursor.1 < 7 && l.cursor.0 == l.lines.len() - 1, "n={n}");
         }
     }
@@ -1216,7 +1684,7 @@ mod tests {
         let draft = format!("{}END", "lorem ipsum dolor ".repeat(4));
         type_str(&mut app, &draft);
         term.draw(|f| app.draw(f)).unwrap();
-        let layout = composer_layout(&draft, 40);
+        let layout = composer_layout(&draft, draft.len(), 40);
         assert!(layout.lines.len() > 1, "the draft is wider than the box");
         let buf = term.backend().buffer().clone();
         let row_text = |y: u16| (0..40).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
@@ -1234,5 +1702,352 @@ mod tests {
         let row: String = (0..40).map(|x| buf[(x, pos.y)].symbol().to_string()).collect();
         assert!(row.trim_end().ends_with("TAIL"), "{row:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crossterm::event::{KeyCode as C, KeyEvent as K, KeyModifiers as M};
+    fn mk(tag: &str) -> (App, std::sync::mpsc::Receiver<Cmd>) {
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-state")).join(format!("{tag}-{}", std::process::id()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reg = Registry { pin: Some("pin".into()), threads: vec![] };
+        (App::new(tx, reg, LocalState::default(), Some(dir.join("state.json"))), rx)
+    }
+    fn key(app: &mut App, c: C, m: M) {
+        app.on_key(K::new(c, m));
+    }
+    fn status(app: &mut App, s: &str) {
+        let gen = app.gen;
+        app.on_event(Event::LoopStatus { gen, status: s.into() });
+    }
+    fn opened(app: &mut App) {
+        app.initial_open_done = true;
+        app.open("pin".into());
+        let gen = app.gen;
+        app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: vec![], has_more: false });
+    }
+    #[test]
+    fn enter_before_catalog_must_not_create_a_thread() {
+        let (mut app, rx) = mk("race");
+        app.start();
+        app.submit("hello"); // catalog not back yet
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::Create { .. })), "created a thread instead of using the resumed one");
+    }
+    #[test]
+    fn enter_after_catalog_failure_must_not_create_a_thread() {
+        let (mut app, rx) = mk("fail");
+        app.start();
+        app.on_event(Event::Catalog(Err("App Server unreachable".into())));
+        app.submit("hello");
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::Create { .. })));
+    }
+    #[test]
+    fn send_failure_keeps_draft() {
+        let (mut app, _rx) = mk("sf");
+        opened(&mut app);
+        app.submit("precious");
+        let gen = app.gen;
+        app.on_event(Event::SendFailed { gen, error: "lease held".into() });
+        assert_eq!(app.composer, "precious");
+        assert!(app.rows().is_empty(), "optimistic row for a message that was never sent");
+    }
+    #[test]
+    fn scroll_position_holds_while_streaming() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = mk("scroll");
+        opened(&mut app);
+        let body: String = (0..200).map(|i| format!("line{i}\n")).collect();
+        app.acc.add_user(&body, "o1");
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        app.scroll_back = 50;
+        t.draw(|f| app.draw(f)).unwrap();
+        let top = |t: &Terminal<TestBackend>| (31..60).map(|x| t.backend().buffer()[(x, 0)].symbol().to_string()).collect::<String>();
+        let before = top(&t);
+        app.acc.add_user("new\nmore\nlines", "o2");
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(before, top(&t), "view moved under the reader");
+    }
+    #[test]
+    fn composer_shows_the_line_being_typed() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = mk("comp");
+        opened(&mut app);
+        app.set_composer((0..20).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n"));
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let screen: String = t.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect();
+        assert!(screen.contains("row19"));
+    }
+    #[test]
+    #[ignore = "timing; run with --release --ignored --nocapture"]
+    fn frame_cost() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = mk("perf");
+        opened(&mut app);
+        for i in 0..700 { app.acc.add_user(&"some words that wrap across the pane ".repeat(40), &format!("o{i}")); }
+        for i in 0..300 {
+            app.acc.apply(&SdkMsg::ToolResult { tool_call_id: format!("t{i}"), content: "word ".repeat(6000), is_error: false, run_id: None, seq_id: None });
+        }
+        let mut t = Terminal::new(TestBackend::new(140, 45)).unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 { t.draw(|f| app.draw(f)).unwrap(); }
+        println!("FRAME {:?}", t0.elapsed() / 10);
+    }
+    #[test]
+    fn paste_never_submits() {
+        let (mut app, rx) = mk("paste");
+        opened(&mut app);
+        rx.try_iter().count();
+        app.on_paste("line one\r\nline two\n");
+        assert_eq!(app.composer, "line one\nline two\n");
+        assert!(rx.try_iter().next().is_none());
+    }
+    #[test]
+    fn reconnect_mid_turn_blocks_send_then_reloads() {
+        let (mut app, rx) = mk("attach");
+        opened(&mut app);
+        status(&mut app, "PROCESSING_API_RESPONSE");
+        rx.try_iter().count();
+        app.submit("second message");
+        assert!(rx.try_iter().next().is_none(), "sent into a running turn");
+        assert_eq!(app.composer, "second message");
+        status(&mut app, "WAITING_ON_INPUT");
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::LoadOlder { limit: 100, .. }]));
+        app.submit("second message");
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::Send { .. })));
+    }
+    fn history(app: &mut App, result: Result<(Vec<serde_json::Value>, bool), String>) {
+        let gen = app.gen;
+        app.on_event(Event::History { gen, conversation_id: "pin".into(), limit: 100, result });
+    }
+    #[test]
+    fn idle_during_load_older_still_reloads_afterwards() {
+        let (mut app, rx) = mk("recon");
+        opened(&mut app);
+        status(&mut app, "PROCESSING_API_RESPONSE");
+        app.has_more = true;
+        key(&mut app, C::Char('o'), M::CONTROL);
+        rx.try_iter().count();
+        status(&mut app, "WAITING_ON_INPUT");
+        assert!(rx.try_iter().next().is_none());
+        history(&mut app, Ok((vec![], false))); // fetched before the turn ended
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::LoadOlder { .. }]));
+        history(&mut app, Ok((vec![], false)));
+        assert!(rx.try_iter().next().is_none(), "reload loop");
+    }
+    #[test]
+    fn a_page_during_the_turn_is_not_the_final_one() {
+        let (mut app, rx) = mk("recon2");
+        opened(&mut app);
+        status(&mut app, "PROCESSING_API_RESPONSE");
+        app.has_more = true;
+        key(&mut app, C::Char('o'), M::CONTROL);
+        history(&mut app, Err("timed out".into()));
+        status(&mut app, "WAITING_ON_APPROVAL");
+        rx.try_iter().count();
+        status(&mut app, "WAITING_ON_INPUT");
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::LoadOlder { .. }]));
+    }
+    #[test]
+    fn failed_reconnect_with_kept_socket_replaces_fenced_history_request() {
+        let (mut app, rx) = mk("kept-history");
+        opened(&mut app);
+        app.has_more = true;
+        app.load_older();
+        let old_gen = app.gen;
+        key(&mut app, C::Char('r'), M::CONTROL);
+        rx.try_iter().count();
+        app.on_event(Event::History {
+            gen: old_gen, conversation_id: "pin".into(), limit: 200, result: Ok((vec![], true)),
+        });
+        let gen = app.gen;
+        app.on_event(Event::OpenFailed { gen, error: "replacement failed".into(), kept: Some(false) });
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::LoadOlder { gen: g, limit: 100 }) if g == gen));
+        history(&mut app, Ok((vec![], true)));
+        app.load_older();
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::LoadOlder { gen: g, limit: 200 }) if g == gen));
+    }
+    #[test]
+    fn reconnect_starts_before_catalog_and_reloads_if_turn_finished_during_open() {
+        let (mut app, rx) = mk("finish-during-open");
+        opened(&mut app);
+        app.submit("reply may finish during reconnect");
+        rx.try_iter().count();
+        key(&mut app, C::Char('r'), M::CONTROL);
+        let gen = app.gen;
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::Open { gen: g, .. }, Cmd::Catalog] if *g == gen));
+        app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: vec![], has_more: false });
+        status(&mut app, "WAITING_ON_INPUT"); // no busy replay: the prior turn already finished
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::LoadOlder { gen: g, .. }) if g == gen));
+    }
+    #[test]
+    fn failed_reconnect_goes_back_to_the_kept_connection() {
+        for busy in [true, false] {
+            let (mut app, rx) = mk("kept");
+            opened(&mut app);
+            app.submit("hi");
+            key(&mut app, C::Char('r'), M::CONTROL);
+            rx.try_iter().count();
+            let gen = app.gen;
+            app.on_event(Event::OpenFailed { gen, error: "x".into(), kept: Some(busy) });
+            app.submit("next");
+            let sent = rx.try_iter().any(|c| matches!(c, Cmd::Send { .. }));
+            assert_eq!(sent, !busy);
+            assert_eq!(app.reattached, busy);
+        }
+    }
+    #[test]
+    fn retry_after_load_older_or_reconnect_keeps_earlier_rows() {
+        let page = |n: usize| (0..n).map(|i| serde_json::json!({"message_type": "assistant_message", "id": format!("m{i}"), "otid": format!("h{i}"), "content": "old"})).collect::<Vec<_>>();
+        let retry = |app: &mut App| {
+            let gen = app.gen;
+            app.on_event(Event::Delta { gen, msg: SdkMsg::Retry { reason: "r".into(), attempt: 1, max_attempts: 3, run_id: None } });
+        };
+        let (mut app, _rx) = mk("mark");
+        opened(&mut app);
+        app.submit("hi");
+        history(&mut app, Ok((page(5), false)));
+        retry(&mut app);
+        assert_eq!(app.rows().len(), 6);
+        key(&mut app, C::Char('r'), M::CONTROL);
+        let gen = app.gen;
+        app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: page(9), has_more: false });
+        retry(&mut app);
+        assert_eq!(app.rows().len(), 9);
+    }
+    #[test]
+    fn first_send_draft_only_goes_to_its_own_thread() {
+        let (mut app, rx) = mk("target");
+        app.initial_open_done = true;
+        app.new_thread();
+        app.submit("for the new thread");
+        app.on_event(Event::Created(Ok("conv-9".into())));
+        app.new_thread(); // refused while the draft waits for its thread
+        assert_eq!(app.current.as_deref(), Some("conv-9"));
+        app.open("pin".into()); // by whatever path
+        let gen = app.gen;
+        app.on_event(Event::Opened { gen, conversation_id: "pin".into(), model: None, context_window: None, messages: vec![], has_more: false });
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::Send { .. })));
+        assert_eq!(app.composer, "for the new thread");
+    }
+    #[test]
+    fn concurrent_creates_keep_their_own_intents() {
+        let (mut a, _ra) = mk("intents");
+        let path = a.state_path.clone().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let (mut b, rb) = mk("intents");
+        for x in [&mut a, &mut b] {
+            x.initial_open_done = true;
+            x.new_thread();
+            x.submit("same");
+        }
+        assert_eq!(LocalState::load(&path).pending_creates.len(), 2);
+        // A settles: B's intent survives, and a third launch cannot take it.
+        a.on_event(Event::Created(Ok("conv-a".into())));
+        assert_eq!(LocalState::load(&path).pending_creates, vec![b.intent.clone().unwrap()]);
+        let launch = || {
+            let (mut c, rc) = mk("intents");
+            c.on_event(Event::Catalog(Ok(vec![])));
+            let resolving = rc.try_iter().any(|m| matches!(m, Cmd::ResolveCreate { .. }));
+            (c, resolving)
+        };
+        assert!(!launch().1, "claimed a live instance's creation");
+        // B dies mid-create: now the next launch resolves it.
+        drop((b, rb));
+        let (mut c, resolving) = launch();
+        assert!(resolving);
+        c.on_event(Event::CreateResolved(Ok(None)));
+        assert!(LocalState::load(&path).pending_creates.is_empty());
+        assert!(!std::fs::read_dir(path.with_file_name("locks")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("create-")));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[test]
+    fn ctrl_n_before_the_catalog_still_recovers_abandoned_creates() {
+        let (mut app, rx) = mk("early-n");
+        let path = app.state_path.clone().unwrap();
+        LocalState::add_intent(&path, &PendingCreate::new("old".into())).unwrap();
+        app.start();
+        app.new_thread();
+        app.on_event(Event::Catalog(Ok(vec![])));
+        let cmds: Vec<_> = rx.try_iter().collect();
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::ResolveCreate { .. })));
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::Open { .. })), "startup selection overrode Ctrl-N");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[test]
+    fn idle_status_after_our_own_turn_does_not_reload() {
+        let (mut app, rx) = mk("own");
+        opened(&mut app);
+        app.submit("hi");
+        status(&mut app, "PROCESSING_API_RESPONSE");
+        let gen = app.gen;
+        app.on_event(Event::TurnDone { gen, success: true, stop_reason: Some("end_turn".into()), detail: None });
+        rx.try_iter().count();
+        status(&mut app, "WAITING_ON_INPUT");
+        assert!(rx.try_iter().next().is_none());
+    }
+    #[test]
+    fn esc_interrupts_and_ctrl_r_escapes_a_stuck_turn() {
+        let (mut app, rx) = mk("esc");
+        opened(&mut app);
+        app.submit("hi");
+        rx.try_iter().count();
+        key(&mut app, C::Esc, M::NONE);
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::Interrupt { .. })));
+        key(&mut app, C::Char('r'), M::CONTROL);
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::Open { .. })));
+    }
+    #[test]
+    fn ctrl_c_with_a_draft_asks_twice() {
+        let (mut app, _rx) = mk("quit");
+        opened(&mut app);
+        key(&mut app, C::Char('x'), M::NONE);
+        key(&mut app, C::Char('c'), M::CONTROL);
+        assert!(!app.quit);
+        key(&mut app, C::Char('y'), M::NONE); // disarms
+        key(&mut app, C::Char('c'), M::CONTROL);
+        assert!(!app.quit);
+        key(&mut app, C::Char('c'), M::CONTROL);
+        assert!(app.quit);
+    }
+    #[test]
+    fn composer_editing_is_utf8_safe() {
+        let (mut app, _rx) = mk("edit");
+        opened(&mut app);
+        app.on_paste("né\nab");
+        key(&mut app, C::Up, M::NONE);
+        key(&mut app, C::Backspace, M::NONE);
+        assert_eq!(app.composer, "n\nab");
+        key(&mut app, C::Down, M::NONE);
+        key(&mut app, C::Delete, M::NONE);
+        assert_eq!(app.composer, "n\na");
+        key(&mut app, C::Char('w'), M::CONTROL);
+        assert_eq!(app.composer, "n\n");
+        key(&mut app, C::Home, M::NONE);
+        key(&mut app, C::Left, M::NONE);
+        key(&mut app, C::Char('u'), M::CONTROL);
+        assert_eq!(app.composer, "\n");
+    }
+    #[test]
+    fn text_typed_while_creating_survives() {
+        let (mut app, rx) = mk("typed");
+        app.initial_open_done = true;
+        app.new_thread();
+        app.submit("first");
+        key(&mut app, C::Char('!'), M::NONE);
+        app.on_event(Event::Created(Ok("conv-9".into())));
+        let gen = app.gen;
+        app.on_event(Event::Opened { gen, conversation_id: "conv-9".into(), model: None, context_window: None, messages: vec![], has_more: false });
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::Send { text, .. } if text == "first")));
+        assert_eq!(app.composer, "first!");
+    }
+    #[test]
+    fn tabs_keep_indentation() {
+        assert_eq!(wrap("\tx", 20), vec!["    x"]);
+        assert_eq!(wrap("  if a:\n      b", 20), vec!["  if a:", "      b"]);
+        assert_eq!(wrap("  aaa bbb", 8), vec!["  aaa", "bbb"]);
+        assert!(wrap("      0123456789", 8).iter().all(|l| l.len() <= 8));
     }
 }

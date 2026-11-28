@@ -3,14 +3,15 @@
 //! time; management reads use a short-lived socket, closed after use.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::approval::{Approvals, Handled};
 use crate::config::{self, Config};
-use crate::lease::Lease;
-use crate::state::{parse_iso_utc_ms, PendingCreate, Registry};
+use crate::lease::{Lease, LeaseError};
+use crate::state::{parse_iso_utc_ms, LocalState, PendingCreate, Registry};
 use crate::transcript::{transform_stream_delta, SdkMsg};
 use crate::transport::{ensure, error_text, Conn};
 
@@ -28,6 +29,8 @@ pub enum Cmd {
     ResolveCreate { intent: PendingCreate },
     /// Load Older: re-fetch one larger newest-first page (`limit`).
     LoadOlder { gen: u64, limit: u64 },
+    /// Stop the running turn (`abort_message`, SDK `AppServerClient.abort`).
+    Interrupt { gen: u64 },
     /// Drop the live session (new-thread mode).
     Close,
     Quit,
@@ -59,7 +62,9 @@ pub enum Event {
     Catalog(Result<Vec<Thread>, String>),
     Opening { gen: u64 },
     Opened { gen: u64, conversation_id: String, model: Option<String>, context_window: Option<u64>, messages: Vec<Value>, has_more: bool },
-    OpenFailed { gen: u64, error: String },
+    /// `kept`: the previous connection to this same thread is still live and
+    /// now answers to `gen`; the value says whether a turn is running on it.
+    OpenFailed { gen: u64, error: String, kept: Option<bool> },
     Delta { gen: u64, msg: SdkMsg },
     Usage { gen: u64, usage: Usage },
     LoopStatus { gen: u64, status: String },
@@ -77,9 +82,19 @@ pub enum Event {
     Trace(String),
 }
 
+/// A parked approval is the worker's recovery path, not a running reply: it
+/// does not block sending.
+pub fn loop_busy(status: &str) -> bool {
+    !matches!(status, "WAITING_ON_INPUT" | "WAITING_ON_APPROVAL")
+}
+
 struct Turn {
     evidence: bool,
     requires_approval_stop: bool,
+    /// The server acknowledged that it aborted this turn.
+    aborted: bool,
+    /// The loop went idle while an abort was still unacknowledged.
+    idle: bool,
 }
 
 /// Per-turn usage ledger. One entry per `usage_statistics` step, deduped by
@@ -160,13 +175,35 @@ struct Live {
     recovering: bool,
     /// Cross-instance send lease, held through a turn or a recovery.
     lease: Option<Lease>,
+    /// The running turn is one we sent before a reconnect (`turn` is gone).
+    owned: bool,
+    /// The loop reported activity which has not since settled.
+    busy: bool,
+    /// An `abort_message` awaiting its response.
+    abort: Option<(String, Instant)>,
 }
+
+#[derive(Default)]
+struct TurnHandoff {
+    lease: Option<Lease>,
+    owned: bool,
+    busy: bool,
+}
+
+impl Live {
+    fn take_handoff(&mut self) -> TurnHandoff {
+        TurnHandoff { lease: self.lease.take(), owned: self.owned || self.turn.is_some(), busy: self.busy }
+    }
+}
+
+/// How long an unanswered abort may hold back an idle turn's outcome.
+const ABORT_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Worker {
     cfg: Config,
     registry: Registry,
     permission_mode: Option<String>,
-    approvals: Approvals,
+    approvals: Arc<Mutex<Approvals>>,
     pub trace: bool,
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
@@ -181,7 +218,7 @@ pub struct Worker {
 impl Worker {
     pub fn new(cfg: Config, registry: Registry, permission_mode: Option<String>, rx: Receiver<Cmd>, tx: Sender<Event>) -> Self {
         let lock_dir = crate::lease::lock_dir(&cfg.state_file);
-        Worker { cfg, registry, permission_mode, approvals: Approvals::default(), trace: false, rx, tx, live: None, lock_dir, listed: Vec::new() }
+        Worker { cfg, registry, permission_mode, approvals: Arc::default(), trace: false, rx, tx, live: None, lock_dir, listed: Vec::new() }
     }
 
     fn emit(&self, e: Event) {
@@ -189,9 +226,34 @@ impl Worker {
     }
 
     fn connect(&self, label: &str) -> Result<Conn, String> {
+        Self::connect_to(&self.cfg, label)
+    }
+
+    fn connect_to(cfg: &Config, label: &str) -> Result<Conn, String> {
         // Read the token on every connect; never keep it outside the transport.
-        let token = config::read_token(&self.cfg.token_file)?;
-        Conn::connect(&self.cfg.ws_url, &token, label)
+        let token = config::read_token(&cfg.token_file)?;
+        Conn::connect(&cfg.ws_url, &token, label)
+    }
+
+    /// Independent socket I/O must leave the subscribed socket able to answer
+    /// pings and process turn events. The worker still owns the live socket.
+    fn while_servicing_live<T: Send>(
+        &mut self,
+        task: impl FnOnce() -> T + Send,
+        mut on_disconnect: impl FnMut(TurnHandoff),
+    ) -> T {
+        if self.live.is_none() {
+            return task();
+        }
+        std::thread::scope(|scope| {
+            let request = scope.spawn(task);
+            while self.live.is_some() && !request.is_finished() {
+                if let Some(handoff) = self.pump() {
+                    on_disconnect(handoff);
+                }
+            }
+            request.join().expect("App Server request thread panicked")
+        })
     }
 
     /// Open, rename, and archive targets: registry members (pin, threads this
@@ -234,6 +296,7 @@ impl Worker {
                 }
                 Some(Cmd::Open { conversation_id, gen }) => self.open(conversation_id, gen),
                 Some(Cmd::Send { gen, text, otid }) => self.send(gen, text, otid),
+                Some(Cmd::Interrupt { gen }) => self.interrupt(gen),
                 Some(Cmd::Create { summary }) => {
                     let r = self.create(summary);
                     self.emit(Event::Created(r));
@@ -253,7 +316,7 @@ impl Worker {
                 }
                 None => {}
             }
-            self.pump();
+            drop(self.pump());
         }
         if let Some(live) = self.live.take() {
             live.conn.close();
@@ -267,11 +330,23 @@ impl Worker {
     /// rename, and archive accept what the list shows; open still re-validates
     /// agent and archive state on retrieve.
     fn catalog(&mut self) -> Result<Vec<Thread>, String> {
-        let mut conn = self.connect("catalog")?;
+        let cfg = self.cfg.clone();
+        let registry = self.registry.clone();
+        let r = self.while_servicing_live(|| Self::fetch_catalog(&cfg, &registry), drop);
+        // What the list just showed: open, rename, and archive accept these
+        // even when they are not registry members.
+        if let Ok(threads) = &r {
+            self.listed = threads.iter().map(|t| t.id.clone()).collect();
+        }
+        r
+    }
+
+    fn fetch_catalog(cfg: &Config, registry: &Registry) -> Result<Vec<Thread>, String> {
+        let mut conn = Self::connect_to(cfg, "catalog")?;
         let mut drop_sink = |_m: Value| -> Option<Value> { None };
         let result = (|| {
-            let (mut rows, _pages) = list_agent_catalog(&mut conn, &self.cfg.agent_id, &mut drop_sink)?;
-            for id in &self.registry.members() {
+            let (mut rows, _pages) = list_agent_catalog(&mut conn, &cfg.agent_id, &mut drop_sink)?;
+            for id in &registry.members() {
                 if !rows.iter().any(|c| c.get("id").and_then(Value::as_str) == Some(id)) {
                     let r = conn.request("conversation_retrieve", json!({"conversation_id": id}), "conversation_retrieve_response", &mut drop_sink)?;
                     if let Ok(c) = ensure(&r, "conversation", "conversation_retrieve") {
@@ -279,9 +354,8 @@ impl Worker {
                     }
                 }
             }
-            let rows = filter_catalog_rows(&rows, &self.cfg.agent_id);
-            self.listed = rows.iter().filter_map(|c| c.get("id").and_then(Value::as_str)).map(str::to_string).collect();
-            Ok(catalog_threads(&rows, self.registry.pin.as_deref()))
+            let rows = filter_catalog_rows(&rows, &cfg.agent_id);
+            Ok(catalog_threads(&rows, registry.pin.as_deref()))
         })();
         conn.close();
         result
@@ -291,26 +365,32 @@ impl Worker {
     /// retrieve for agent_id, runtime_start, then list messages on the same
     /// session socket.
     fn open(&mut self, conversation_id: String, gen: u64) {
-        if let Some(old) = self.live.take() {
-            old.conn.close();
+        // Make before break: the server cancels a running turn when its last
+        // subscribed connection closes, and fails it over to another
+        // subscriber otherwise (letta-code cleanupListenerConnection). So a
+        // reconnect to the same thread keeps the old socket until the new one
+        // has subscribed (runtime_start).
+        if self.live.as_ref().is_some_and(|o| o.conversation_id != conversation_id) {
+            self.live.take().unwrap().conn.close();
         }
         self.emit(Event::Opening { gen });
         if !self.is_member(&conversation_id) {
-            self.emit(Event::OpenFailed { gen, error: "conversation is not in the porch catalog".into() });
+            self.open_failed(gen, "conversation is not in the porch catalog".into());
             return;
         }
         let mut buffered: Vec<Value> = Vec::new();
         let mut handled: Vec<Handled> = Vec::new();
-        let mut approvals = std::mem::take(&mut self.approvals);
-        let agent_scope = self.cfg.agent_id.clone();
+        let approvals = Arc::clone(&self.approvals);
+        let cfg = self.cfg.clone();
         let mode = self.permission_mode.clone();
-        let result = (|| -> Result<(Conn, Value, Value), String> {
-            let mut conn = self.connect("session")?;
+        let mut disconnected = TurnHandoff::default();
+        let result = self.while_servicing_live(|| -> Result<(Conn, Value, Value), String> {
+            let mut conn = Self::connect_to(&cfg, "session")?;
             // The control handler is live from the first frame: approvals that
             // arrive during retrieve / runtime_start / history are answered at
             // once, not after the history page.
             let mut sink = |m: Value| -> Option<Value> {
-                if let Some(h) = approvals.handle(&m, (&agent_scope, &conversation_id), mode.as_deref()) {
+                if let Some(h) = approvals.lock().unwrap().handle(&m, (&cfg.agent_id, &conversation_id), mode.as_deref()) {
                     let reply = h.response.clone();
                     handled.push(h);
                     return Some(reply);
@@ -321,7 +401,7 @@ impl Worker {
             let r = conn.request("conversation_retrieve", json!({"conversation_id": conversation_id}), "conversation_retrieve_response", &mut sink)?;
             let conv = ensure(&r, "conversation", "conversation_retrieve")?;
             let agent_id = conv.get("agent_id").and_then(Value::as_str).unwrap_or("");
-            if agent_id != self.cfg.agent_id {
+            if agent_id != cfg.agent_id {
                 return Err("conversation belongs to a different agent".into());
             }
             if conv.get("archived").and_then(Value::as_bool) == Some(true) {
@@ -334,7 +414,7 @@ impl Worker {
                 "recover_approvals": false,
                 "force_device_status": true,
             });
-            if let Some(mode) = &self.permission_mode {
+            if let Some(mode) = &mode {
                 start["mode"] = json!(mode);
             }
             let rs = conn.request("runtime_start", start, "runtime_start_response", &mut sink)?;
@@ -358,14 +438,28 @@ impl Worker {
                 return Err(error_text(&page, "conversation_messages_list"));
             }
             Ok((conn, rs, page))
-        })();
-        self.approvals = approvals;
+        }, |handoff| disconnected = handoff);
         for h in &handled {
             self.approval_notice(h);
         }
+        // A turn still running keeps this copy's send lease across the swap;
+        // it is released when the server reports the thread idle.
         match result {
-            Err(error) => self.emit(Event::OpenFailed { gen, error }),
+            Err(error) => {
+                drop(disconnected);
+                self.open_failed(gen, error);
+            }
             Ok((conn, rs, page)) => {
+                // Carry ownership through any number of reconnects: after the
+                // first one there is no `turn` left to infer it from.
+                let TurnHandoff { lease, owned, busy } = match self.live.take() {
+                    Some(mut old) => {
+                        let handoff = old.take_handoff();
+                        old.conn.close();
+                        handoff
+                    }
+                    None => disconnected,
+                };
                 let agent = rs.get("agent");
                 let model = agent.and_then(|a| a.get("model")).and_then(Value::as_str).map(str::to_string);
                 let context_window = agent.and_then(|a| {
@@ -384,7 +478,10 @@ impl Worker {
                     usage: None,
                     recovery: None,
                     recovering: false,
-                    lease: None,
+                    lease,
+                    owned,
+                    busy,
+                    abort: None,
                 });
                 self.emit(Event::Opened { gen, conversation_id, model, context_window, messages, has_more });
                 for m in buffered {
@@ -394,6 +491,16 @@ impl Worker {
         }
     }
 
+    /// A failed reconnect must not cost the running turn: the old socket may be
+    /// its last subscriber, so it stays, answering to the new generation.
+    fn open_failed(&mut self, gen: u64, error: String) {
+        let kept = self.live.as_mut().map(|old| {
+            old.gen = gen;
+            old.turn.is_some() || old.owned || old.busy
+        });
+        self.emit(Event::OpenFailed { gen, error, kept });
+    }
+
     /// `{type:"input", runtime, payload:{kind:"create_message", ...}}` —
     /// SDK `sendTurnMessage` (client_message_id is the caller's otid).
     fn send(&mut self, gen: u64, text: String, otid: String) {
@@ -401,7 +508,7 @@ impl Worker {
             self.emit(Event::SendFailed { gen, error: "no live session for this thread".into() });
             return;
         };
-        if live.turn.is_some() {
+        if live.turn.is_some() || live.owned || live.busy {
             self.emit(Event::SendFailed { gen, error: "a reply is already in progress".into() });
             return;
         }
@@ -428,27 +535,81 @@ impl Worker {
         });
         match live.conn.send(&cmd) {
             Ok(()) => {
-                live.turn = Some(Turn { evidence: false, requires_approval_stop: false });
+                live.turn = Some(Turn { evidence: false, requires_approval_stop: false, aborted: false, idle: false });
                 live.usage = Some(TurnUsage::default());
                 live.recovering = false;
+                live.owned = false;
+                live.abort = None;
             }
-            Err(error) => self.emit(Event::SendFailed { gen, error }),
+            Err(error) => {
+                // Drop the socket without flushing: a half-written frame must
+                // not complete later, after the draft went back to the user.
+                self.live = None;
+                self.emit(Event::SendFailed { gen, error: error.clone() });
+                self.emit(Event::Disconnected { gen, error });
+            }
         }
     }
 
-    fn pump(&mut self) {
+    fn interrupt(&mut self, gen: u64) {
+        let Some(live) = self.live.as_mut().filter(|l| l.gen == gen) else { return };
+        if live.turn.is_none() && !live.owned {
+            self.emit(Event::Notice("no reply of ours is running to stop".into()));
+            return;
+        }
+        if live.abort.is_some() {
+            return; // one at a time: its answer is still to come
+        }
+        let rid = live.conn.next_request_id("abort");
+        let cmd = json!({
+            "type": "abort_message",
+            "request_id": rid,
+            "runtime": {"agent_id": live.agent_id, "conversation_id": live.conversation_id},
+        });
+        match live.conn.send(&cmd) {
+            Ok(()) => live.abort = Some((rid, Instant::now())),
+            Err(e) => self.emit(Event::Notice(format!("could not stop the reply: {e}"))),
+        }
+    }
+
+    /// Settle a turn whose idle status arrived while an abort was pending.
+    fn abort_answered(&mut self, aborted: bool) {
+        let Some(live) = self.live.as_mut() else { return };
+        live.abort = None;
+        let Some(t) = live.turn.as_mut() else { return };
+        t.aborted = aborted;
+        if t.idle {
+            self.idle();
+        }
+    }
+
+    /// SDK handleLoopStatusMessage: the loop is idle, so the turn is over.
+    fn idle(&mut self) {
+        let aborted = self.live.as_ref().and_then(|l| l.turn.as_ref()).is_some_and(|t| t.aborted);
+        self.complete(!aborted, aborted.then(|| "interrupted".into()), None);
+    }
+
+    fn pump(&mut self) -> Option<TurnHandoff> {
+        if self.live.as_ref().and_then(|l| l.abort.as_ref()).is_some_and(|(_, at)| at.elapsed() > ABORT_ACK_TIMEOUT) {
+            self.emit(Event::Notice("the server did not answer the stop request".into()));
+            self.abort_answered(false);
+        }
         for _ in 0..256 {
-            let Some(live) = self.live.as_mut() else { return };
+            let live = self.live.as_mut()?;
             match live.conn.poll() {
                 Ok(Some(m)) => self.dispatch(m),
-                Ok(None) => return,
+                Ok(None) => return None,
                 Err(error) => {
-                    let live = self.live.take().unwrap();
-                    self.emit(Event::Disconnected { gen: live.gen, error });
-                    return;
+                    let mut dead = self.live.take().unwrap();
+                    let gen = dead.gen;
+                    let handoff = dead.take_handoff();
+                    drop(dead);
+                    self.emit(Event::Disconnected { gen, error });
+                    return Some(handoff);
                 }
             }
         }
+        None
     }
 
     fn complete(&mut self, success: bool, stop_reason: Option<String>, detail: Option<String>) {
@@ -456,6 +617,9 @@ impl Worker {
         if live.turn.take().is_none() {
             return; // duplicate terminal signal
         }
+        live.abort = None;
+        // The terminal frame can precede the next loop-status broadcast.
+        live.busy = false;
         if live.recovery.is_none() {
             live.lease = None; // release after the turn's final cleanup
         }
@@ -473,7 +637,7 @@ impl Worker {
 
         if ty == "control_request" {
             let scope = (live.agent_id.clone(), live.conversation_id.clone());
-            let Some(h) = self.approvals.handle(&m, (&scope.0, &scope.1), self.permission_mode.as_deref()) else { return };
+            let Some(h) = self.approvals.lock().unwrap().handle(&m, (&scope.0, &scope.1), self.permission_mode.as_deref()) else { return };
             let live = self.live.as_mut().unwrap();
             if let Err(e) = live.conn.send(&h.response) {
                 self.emit(Event::Notice(format!("approval send failed: {e}")));
@@ -502,8 +666,16 @@ impl Worker {
             let Some(status) = m.pointer("/loop_status/status").and_then(Value::as_str).map(str::to_string) else { return };
             self.emit(Event::LoopStatus { gen, status: status.clone() });
             let live = self.live.as_mut().unwrap();
-            match &live.turn {
+            live.busy = loop_busy(&status);
+            match live.turn.as_mut() {
                 None => {
+                    if status == "WAITING_ON_INPUT" && live.recovery.is_none() {
+                        live.lease = None; // a carried-over turn is over
+                    }
+                    if status == "WAITING_ON_INPUT" {
+                        live.owned = false;
+                        live.abort = None;
+                    }
                     // Parked turn from an earlier session: recover once.
                     if status == "WAITING_ON_APPROVAL" && !live.recovering {
                         live.recovering = true;
@@ -533,7 +705,9 @@ impl Worker {
                             }
                             Err(e) => {
                                 live.recovering = false; // a later park may retry
-                                live.lease = None;
+                                if !live.owned {
+                                    live.lease = None;
+                                }
                                 self.emit(Event::Notice(format!("approval recovery failed: {e}")));
                             }
                         }
@@ -542,10 +716,30 @@ impl Worker {
                 Some(turn) => {
                     // WAITING_ON_APPROVAL: keep waiting for the approval path.
                     if status == "WAITING_ON_INPUT" && turn.evidence {
-                        self.complete(true, None, None);
+                        if live.abort.is_some() {
+                            turn.idle = true; // the abort's answer says which it was
+                        } else {
+                            self.idle();
+                        }
                     }
                 }
             }
+            return;
+        }
+
+        if ty == "abort_message_response" {
+            let rid = m.get("request_id").and_then(Value::as_str);
+            if rid.is_none() || live.abort.as_ref().map(|(r, _)| r.as_str()) != rid {
+                return; // an earlier turn's abort
+            }
+            if m.get("success").and_then(Value::as_bool) != Some(true) {
+                let text = error_text(&m, "stop");
+                self.emit(Event::Notice(text));
+            } else if m.get("aborted").and_then(Value::as_bool) != Some(true) {
+                self.emit(Event::Notice("nothing was running to stop".into()));
+            }
+            let ok = |k: &str| m.get(k).and_then(Value::as_bool) == Some(true);
+            self.abort_answered(ok("success") && ok("aborted"));
             return;
         }
 
@@ -555,7 +749,7 @@ impl Worker {
                 return; // not our recovery request
             }
             live.recovery = None;
-            if live.turn.is_none() {
+            if live.turn.is_none() && !live.owned {
                 live.lease = None;
             }
             if m.get("success").and_then(Value::as_bool) != Some(true) {
@@ -672,7 +866,17 @@ impl Worker {
             return Err(error_text(&r, "conversation_list"));
         }
         let rows = r.get("conversations").and_then(Value::as_array).cloned().unwrap_or_default();
-        let found = resolve_intent(&rows, &self.cfg.agent_id, &self.registry.members(), &intent, crate::state::now_ms())?;
+        // Other instances' threads are not ours to adopt: neither the ones they
+        // registered since we started, nor one they may be creating right now.
+        let disk = LocalState::load(&self.cfg.state_file);
+        for other in disk.pending_creates.iter().filter(|p| p.id != intent.id && p.title == intent.title) {
+            if matches!(crate::lease::acquire(&self.lock_dir, &other.lease_name()), Err(LeaseError::Held)) {
+                return Err("another porch-chat is creating a thread with the same title".into());
+            }
+        }
+        let mut members = self.registry.members();
+        members.extend(disk.created_conversation_ids);
+        let found = resolve_intent(&rows, &self.cfg.agent_id, &members, &intent, crate::state::now_ms())?;
         if let Some(id) = &found {
             if !self.registry.threads.contains(id) {
                 self.registry.threads.push(id.clone());
@@ -690,7 +894,7 @@ impl Worker {
             return Err("conversation is not in the porch catalog".into());
         }
         if self.live.as_ref().is_some_and(|l| l.conversation_id == conversation_id) {
-            if self.live.as_ref().is_some_and(|l| l.turn.is_some()) {
+            if self.live.as_ref().is_some_and(|l| l.turn.is_some() || l.owned) {
                 return Err("a reply is in progress in this conversation".into());
             }
             self.live.take().unwrap().conn.close();
@@ -901,7 +1105,7 @@ impl Worker {
             let scope = (live.agent_id.clone(), live.conversation_id.clone());
             let mode = permission_mode.clone();
             let mut sink = |m: Value| -> Option<Value> {
-                if let Some(h) = approvals.handle(&m, (&scope.0, &scope.1), mode.as_deref()) {
+                if let Some(h) = approvals.lock().unwrap().handle(&m, (&scope.0, &scope.1), mode.as_deref()) {
                     let reply = h.response.clone();
                     handled.push(h);
                     return Some(reply);
@@ -1066,7 +1270,7 @@ mod tests {
 
     #[test]
     fn uncertain_create_resolution() {
-        let intent = PendingCreate { title: "hello puck".into(), started_at_ms: 1_795_371_526_000 };
+        let intent = PendingCreate { id: "i".into(), title: "hello puck".into(), started_at_ms: 1_795_371_526_000 };
         let now = intent.started_at_ms + 30_000;
         let conv = |id: &str, title: &str, at: &str| json!({"id": id, "agent_id": "a", "summary": title, "created_at": at, "archived": false});
         let ours = conv("local-conv-9", "hello puck", "2026-11-22T18:18:47.000Z");
@@ -1149,5 +1353,581 @@ mod tests {
         assert_eq!(pages, CATALOG_MAX_PAGES);
         // Errors propagate.
         assert!(page_catalog(|_| Err("conversation_list: boom".into())).is_err());
+    }
+}
+
+/// The worker against a scripted loopback server.
+#[cfg(test)]
+mod fake_server {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{mpsc, Arc, Mutex};
+    use tungstenite::{accept, Message};
+
+    #[derive(Default)]
+    struct Script {
+        fail_history: AtomicBool,
+        fail_start: AtomicBool,
+        close_original_on_replacement: AtomicBool,
+        original_closed: AtomicBool,
+        watchdog: AtomicBool,
+        pongs: AtomicUsize,
+        /// Connections currently subscribed by `runtime_start`.
+        subscribed: AtomicUsize,
+        /// Lowest subscriber count seen after the first subscription.
+        dropped_to_zero: AtomicBool,
+        aborts: Mutex<Vec<String>>,
+        outbox: Mutex<Vec<Value>>,
+        rows: Mutex<Vec<Value>>,
+    }
+
+    impl Script {
+        // Hold the new request open while the original subscriber answers
+        // three pings, or until the watchdog disconnects it.
+        fn wait_for_heartbeat(&self) {
+            if self.watchdog.load(SeqCst) {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while self.pongs.load(SeqCst) < 3 && !self.dropped_to_zero.load(SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    fn serve(tcp: TcpStream, s: Arc<Script>) {
+        let mut ws = accept(tcp).unwrap();
+        ws.get_ref().set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        let mut subscribed = false;
+        let mut original = false;
+        let mut closing = false;
+        let mut ping_at = None;
+        loop {
+            if subscribed {
+                if original && !closing && s.close_original_on_replacement.load(SeqCst)
+                    && s.subscribed.load(SeqCst) > 1
+                {
+                    closing = true;
+                    let _ = ws.close(None);
+                }
+                if s.watchdog.load(SeqCst) && s.pongs.load(SeqCst) < 3 {
+                    match ping_at {
+                        Some(at) if Instant::now() >= at => break,
+                        None => {
+                            if ws.send(Message::Ping(b"heartbeat".to_vec())).is_err() {
+                                break;
+                            }
+                            ping_at = Some(Instant::now() + Duration::from_millis(350));
+                        }
+                        _ => {}
+                    }
+                }
+                for m in s.outbox.lock().unwrap().drain(..) {
+                    let _ = ws.send(Message::text(m.to_string()));
+                }
+            }
+            let m: Value = match ws.read() {
+                Ok(Message::Text(t)) => serde_json::from_str(&t).unwrap(),
+                Ok(Message::Pong(payload)) if payload.as_slice() == b"heartbeat" && ping_at.take().is_some() => {
+                    s.pongs.fetch_add(1, SeqCst);
+                    continue;
+                }
+                Ok(Message::Close(_)) => break,
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                Err(_) => break,
+            };
+            let id = m["request_id"].clone();
+            let reply = match m["type"].as_str().unwrap() {
+                "conversation_retrieve" => json!({"type": "conversation_retrieve_response", "request_id": id, "success": true, "conversation": {"agent_id": "agent"}}),
+                "runtime_start" if s.fail_start.load(SeqCst) => {
+                    s.wait_for_heartbeat();
+                    json!({"type": "runtime_start_response", "request_id": id, "success": false, "error": "no"})
+                }
+                "runtime_start" => {
+                    subscribed = true;
+                    original = s.subscribed.fetch_add(1, SeqCst) == 0;
+                    json!({"type": "runtime_start_response", "request_id": id, "success": true, "runtime": {"agent_id": "agent", "conversation_id": "conv"}})
+                }
+                "conversation_messages_list" => {
+                    if !original && s.close_original_on_replacement.load(SeqCst) {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !s.original_closed.load(SeqCst) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    json!({"type": "conversation_messages_list_response", "request_id": id, "success": !s.fail_history.load(SeqCst), "messages": []})
+                }
+                "conversation_list" => {
+                    s.wait_for_heartbeat();
+                    json!({"type": "conversation_list_response", "request_id": id, "success": true, "conversations": s.rows.lock().unwrap().clone()})
+                }
+                "abort_message" => {
+                    s.aborts.lock().unwrap().push(id.as_str().unwrap().into());
+                    continue;
+                }
+                _ => continue,
+            };
+            let _ = ws.send(Message::text(reply.to_string()));
+        }
+        if subscribed && s.subscribed.fetch_sub(1, SeqCst) == 1 {
+            s.dropped_to_zero.store(true, SeqCst);
+        }
+        if closing {
+            s.original_closed.store(true, SeqCst);
+        }
+    }
+
+    struct Rig {
+        s: Arc<Script>,
+        w: Worker,
+        rx: Receiver<Event>,
+        _cmd: Sender<Cmd>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Rig {
+        fn new(tag: &str) -> Rig {
+            let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-state")).join(format!("fake-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("token"), "t").unwrap();
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let cfg = Config {
+                ws_url: format!("ws://{}/ws", l.local_addr().unwrap()),
+                token_file: dir.join("token"),
+                agent_id: "agent".into(),
+                porch_conversation_id: None,
+                registry_file: dir.join("none"),
+                state_file: dir.join("state.json"),
+                permission_mode: None,
+            };
+            let s = Arc::new(Script::default());
+            let shared = s.clone();
+            std::thread::spawn(move || {
+                for c in l.incoming().flatten() {
+                    let s = shared.clone();
+                    std::thread::spawn(move || serve(c, s));
+                }
+            });
+            let (_cmd, crx) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let reg = Registry { pin: Some("conv".into()), threads: vec![] };
+            let mut r = Rig { s, w: Worker::new(cfg, reg, None, crx, tx), rx, _cmd, dir };
+            r.w.open("conv".into(), 1);
+            assert!(r.events().iter().any(|e| matches!(e, Event::Opened { .. })));
+            r
+        }
+        fn events(&self) -> Vec<Event> {
+            self.rx.try_iter().collect()
+        }
+        fn push(&mut self, body: Value) -> Vec<Event> {
+            let mut m = body;
+            m["runtime"] = json!({"agent_id": "agent", "conversation_id": "conv"});
+            self.s.outbox.lock().unwrap().push(m);
+            self.settle()
+        }
+        /// Pump long enough for scripted frames to land.
+        fn settle(&mut self) -> Vec<Event> {
+            let end = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < end {
+                drop(self.w.pump());
+            }
+            self.events()
+        }
+        fn status(&mut self, st: &str) -> Vec<Event> {
+            self.push(json!({"type": "update_loop_status", "loop_status": {"status": st}}))
+        }
+        /// A turn of ours, streaming.
+        fn turn(&mut self, gen: u64) {
+            self.w.send(gen, "hi".into(), "o".into());
+            self.status("PROCESSING_API_RESPONSE");
+            self.push(json!({"type": "stream_delta", "delta": {"message_type": "assistant_message", "content": "x", "run_id": "r"}}));
+        }
+        fn leased(&self) -> bool {
+            crate::lease::acquire(&self.w.lock_dir, "conv").is_err()
+        }
+        fn abort_reply(&mut self, n: usize, aborted: bool) -> Vec<Event> {
+            let id = self.s.aborts.lock().unwrap()[n].clone();
+            self.push(json!({"type": "abort_message_response", "request_id": id, "success": true, "aborted": aborted}))
+        }
+    }
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn done(ev: &[Event]) -> Option<bool> {
+        ev.iter().find_map(|e| if let Event::TurnDone { success, .. } = e { Some(*success) } else { None })
+    }
+
+    #[test]
+    fn failed_reconnect_keeps_the_turn_and_its_socket() {
+        let mut r = Rig::new("fail");
+        r.turn(1);
+        for (i, at_start) in [(2, true), (3, false)] {
+            r.s.fail_start.store(at_start, SeqCst);
+            r.s.fail_history.store(!at_start, SeqCst);
+            r.w.open("conv".into(), i);
+            assert!(r.events().iter().any(|e| matches!(e, Event::OpenFailed { kept: Some(true), .. })));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!r.s.dropped_to_zero.load(SeqCst), "server lost its last subscriber");
+        assert!(r.leased());
+        let ev = r.status("WAITING_ON_INPUT");
+        assert!(ev.iter().any(|e| matches!(e, Event::TurnDone { gen: 3, success: true, .. })), "{ev:?}");
+        assert!(!r.leased());
+    }
+
+    #[test]
+    fn slow_failed_reconnect_services_old_socket_watchdog() {
+        let mut r = Rig::new("reconnect-watchdog");
+        r.turn(1);
+        r.s.fail_start.store(true, SeqCst);
+        r.s.watchdog.store(true, SeqCst);
+        r.w.open("conv".into(), 2);
+        assert_eq!(r.s.pongs.load(SeqCst), 3);
+        assert!(!r.s.dropped_to_zero.load(SeqCst));
+        assert!(r.events().iter().any(|e| matches!(e, Event::OpenFailed { gen: 2, kept: Some(true), .. })));
+        assert!(r.leased());
+        let ev = r.status("WAITING_ON_INPUT");
+        assert!(ev.iter().any(|e| matches!(e, Event::TurnDone { gen: 2, success: true, .. })));
+    }
+
+    #[test]
+    fn replacement_inherits_lease_and_stop_rights_if_old_socket_dies() {
+        let mut r = Rig::new("replacement-handoff");
+        r.turn(1);
+        r.s.close_original_on_replacement.store(true, SeqCst);
+        r.w.open("conv".into(), 2);
+        let events = r.events();
+        assert!(events.iter().any(|e| matches!(e, Event::Disconnected { gen: 1, .. })));
+        assert!(events.iter().any(|e| matches!(e, Event::Opened { gen: 2, .. })));
+        assert!(!r.s.dropped_to_zero.load(SeqCst));
+        assert!(r.leased());
+        r.w.interrupt(2);
+        r.settle();
+        assert_eq!(r.s.aborts.lock().unwrap().len(), 1);
+        r.status("WAITING_ON_INPUT");
+        assert!(!r.leased());
+    }
+
+    #[test]
+    fn failed_replacement_releases_lease_if_old_socket_dies() {
+        let mut r = Rig::new("replacement-failed");
+        r.turn(1);
+        r.s.close_original_on_replacement.store(true, SeqCst);
+        r.s.fail_history.store(true, SeqCst);
+        r.w.open("conv".into(), 2);
+        let events = r.events();
+        assert!(events.iter().any(|e| matches!(e, Event::Disconnected { gen: 1, .. })));
+        assert!(events.iter().any(|e| matches!(e, Event::OpenFailed { gen: 2, kept: None, .. })));
+        assert!(!r.leased());
+    }
+
+    #[test]
+    fn terminal_turn_allows_follow_up_before_idle_status() {
+        let mut r = Rig::new("terminal-before-idle");
+        r.turn(1);
+        let events = r.push(json!({"type": "stream_delta", "delta": {
+            "message_type": "stop_reason", "stop_reason": "end_turn"
+        }}));
+        assert_eq!(done(&events), Some(true));
+        r.w.send(1, "follow-up".into(), "next".into());
+        assert!(!r.events().iter().any(|e| matches!(e, Event::SendFailed { .. })));
+        assert!(r.w.live.as_ref().unwrap().turn.is_some());
+        assert!(r.leased());
+    }
+
+    #[test]
+    fn slow_catalog_refresh_services_live_socket_watchdog() {
+        let mut r = Rig::new("catalog-watchdog");
+        r.turn(1);
+        r.s.watchdog.store(true, SeqCst);
+        r.w.catalog().unwrap();
+        assert_eq!(r.s.pongs.load(SeqCst), 3);
+        assert!(!r.s.dropped_to_zero.load(SeqCst));
+        assert!(r.leased());
+    }
+
+    #[test]
+    fn reattached_turn_keeps_lease_after_approval_sync() {
+        let mut r = Rig::new("reattach-sync");
+        r.turn(1);
+        r.w.open("conv".into(), 2);
+        r.status("WAITING_ON_APPROVAL");
+        let rid = r.w.live.as_ref().unwrap().recovery.clone().unwrap();
+        r.push(json!({"type": "sync_response", "request_id": rid, "success": true}));
+        assert!(r.leased(), "approval acknowledgement released the reattached turn's lease");
+        r.status("WAITING_ON_INPUT");
+        assert!(!r.leased());
+    }
+
+    #[test]
+    fn repeated_reconnects_keep_the_lease_and_the_right_to_stop() {
+        let mut r = Rig::new("repeat");
+        r.turn(1);
+        for gen in 2..=4 {
+            r.w.open("conv".into(), gen);
+            assert!(r.leased(), "lease lost at reconnect {gen}");
+        }
+        assert!(!r.s.dropped_to_zero.load(SeqCst));
+        r.status("PROCESSING_API_RESPONSE");
+        r.w.interrupt(4);
+        r.settle();
+        assert_eq!(r.s.aborts.lock().unwrap().len(), 1);
+        r.status("WAITING_ON_INPUT");
+        assert!(!r.leased());
+        r.w.interrupt(4);
+        r.settle();
+        assert_eq!(r.s.aborts.lock().unwrap().len(), 1, "stopped a turn that is not ours");
+    }
+
+    #[test]
+    fn resolving_never_adopts_another_instances_thread() {
+        let mut r = Rig::new("adopt");
+        let path = r.w.cfg.state_file.clone();
+        let mine = PendingCreate { id: "mine".into(), title: "t".into(), started_at_ms: 1_795_371_526_000 };
+        *r.s.rows.lock().unwrap() = vec![json!({"id": "conv-x", "agent_id": "agent", "summary": "t", "created_at": "2026-11-22T18:18:47.000Z"})];
+        // Someone else is creating the same title right now: undecidable.
+        let other = PendingCreate::new("t".into());
+        LocalState::add_intent(&path, &other).unwrap();
+        let held = crate::lease::acquire(&r.w.lock_dir, &other.lease_name()).unwrap();
+        assert!(r.w.resolve_create(mine.clone()).is_err());
+        // It registered the thread: not ours.
+        LocalState::default().register(&path, "conv-x", Some(&other.id)).unwrap();
+        drop(held);
+        assert_eq!(r.w.resolve_create(mine), Ok(None));
+    }
+
+    #[test]
+    fn a_thread_whose_turn_outlived_a_reconnect_cannot_be_archived() {
+        let mut r = Rig::new("archive");
+        r.turn(1);
+        r.w.open("conv".into(), 2);
+        r.w.registry = Registry { pin: None, threads: vec!["conv".into()] };
+        assert!(r.w.archive("conv".into()).unwrap_err().contains("in progress"));
+    }
+
+    #[test]
+    fn abort_needs_an_owned_turn() {
+        let mut r = Rig::new("foreign");
+        r.status("PROCESSING_API_RESPONSE");
+        r.w.interrupt(1);
+        r.settle();
+        assert!(r.s.aborts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_an_acknowledged_abort_is_an_interruption() {
+        // Refused, then ordinary idle: an ordinary success.
+        let mut r = Rig::new("refused");
+        r.turn(1);
+        r.w.interrupt(1);
+        r.settle();
+        r.abort_reply(0, false);
+        assert_eq!(done(&r.status("WAITING_ON_INPUT")), Some(true));
+        // Idle first, answer second: the answer decides.
+        for (n, aborted) in [(1, true), (2, false)] {
+            r.turn(1);
+            r.w.interrupt(1);
+            r.settle();
+            assert_eq!(done(&r.status("WAITING_ON_INPUT")), None);
+            assert_eq!(done(&r.abort_reply(n, aborted)), Some(!aborted));
+        }
+        // A late answer to an earlier abort does not touch the next turn.
+        r.turn(1);
+        r.abort_reply(1, true);
+        assert_eq!(done(&r.status("WAITING_ON_INPUT")), Some(true));
+    }
+
+    #[test]
+    fn an_unanswered_abort_does_not_hold_the_turn_forever() {
+        let mut r = Rig::new("unanswered");
+        r.turn(1);
+        r.w.interrupt(1);
+        r.settle();
+        assert_eq!(done(&r.status("WAITING_ON_INPUT")), None);
+        r.w.live.as_mut().unwrap().abort.as_mut().unwrap().1 = Instant::now() - ABORT_ACK_TIMEOUT * 2;
+        assert_eq!(done(&r.settle()), Some(true));
+    }
+}
+
+/// Live checks against the real App Server, each in its own throwaway thread
+/// which is archived afterwards. Run explicitly:
+/// `PORCH_CHAT_STATE=/tmp/x/state.json cargo test live_ -- --ignored --nocapture --test-threads=1`
+#[cfg(test)]
+mod live {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct Rig {
+        tx: Sender<Cmd>,
+        rx: Receiver<Event>,
+        id: String,
+        t0: Instant,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Rig {
+        fn new(title: &str) -> Rig {
+            let cfg = Config::load(&config::Overrides::default()).unwrap();
+            assert!(std::env::var_os("PORCH_CHAT_STATE").is_some(), "set PORCH_CHAT_STATE to a scratch file");
+            let (tx, crx) = mpsc::channel();
+            let (etx, rx) = mpsc::channel();
+            let mut w = Worker::new(cfg, Registry::default(), Some("unrestricted".into()), crx, etx);
+            w.trace = true;
+            let handle = Some(std::thread::spawn(move || w.run()));
+            tx.send(Cmd::Create { summary: title.into() }).unwrap();
+            let mut r = Rig { tx, rx, id: String::new(), t0: Instant::now(), handle };
+            let mut id = None;
+            r.until(60, |e| {
+                if let Event::Created(Ok(i)) = e { id = Some(i.clone()); }
+                id.is_some()
+            });
+            r.id = id.expect("created");
+            r
+        }
+        fn open(&mut self, gen: u64) {
+            self.tx.send(Cmd::Open { conversation_id: self.id.clone(), gen }).unwrap();
+            assert!(self.until(60, |e| matches!(e, Event::Opened { .. })));
+        }
+        fn send(&mut self, gen: u64, text: &str) {
+            self.tx.send(Cmd::Send { gen, text: text.into(), otid: crate::app::new_otid() }).unwrap();
+        }
+        fn until(&mut self, secs: u64, mut f: impl FnMut(&Event) -> bool) -> bool {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < end {
+                if let Ok(e) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                    let show = match &e {
+                        Event::Trace(t) if t.contains("loop_status") || t.contains("stop_reason") || t.contains("abort") || t.contains("turn_finished") => Some(t.clone()),
+                        Event::TurnDone { .. } | Event::Notice(_) | Event::Disconnected { .. } | Event::SendFailed { .. } => Some(format!("{e:?}")),
+                        _ => None,
+                    };
+                    if let Some(s) = show {
+                        println!("{:>6.2}s {}", self.t0.elapsed().as_secs_f64(), s.chars().take(160).collect::<String>());
+                    }
+                    if f(&e) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = self.tx.send(Cmd::Archive { conversation_id: self.id.clone() });
+            let ok = self.until(30, |e| matches!(e, Event::Archived(_)));
+            println!("archived {} = {ok}", self.id);
+            let _ = self.tx.send(Cmd::Quit);
+            if let Some(h) = self.handle.take() { let _ = h.join(); }
+        }
+    }
+
+    const LONG: &str = "porch-chat audit check, throwaway thread. Without using any tools, write the numbers from 1 to 400 in order, separated by spaces, then the word DONE-AUDIT. Nothing else.";
+
+    #[test]
+    #[ignore = "live App Server"]
+    fn live_reconnect_mid_stream_keeps_the_turn() {
+        let mut r = Rig::new("porch-chat audit: reconnect");
+        r.open(1);
+        r.send(1, LONG);
+        let mut n = 0;
+        assert!(r.until(120, |e| { if matches!(e, Event::Delta { msg: SdkMsg::Text { kind: crate::transcript::Kind::Assistant, .. }, .. }) { n += 1 } n > 20 }), "never streamed");
+        println!("-- {:.2}s reconnecting mid-stream (Ctrl-R path)", r.t0.elapsed().as_secs_f64());
+        r.open(2);
+        let mut first = None;
+        assert!(r.until(30, |e| { if let Event::LoopStatus { status, .. } = e { first = Some(status.clone()) } first.is_some() }));
+        println!("-- {:.2}s first status after reopen: {first:?}", r.t0.elapsed().as_secs_f64());
+        if first.as_deref() != Some("WAITING_ON_INPUT") {
+            assert!(r.until(180, |e| matches!(e, Event::LoopStatus { status, .. } if status == "WAITING_ON_INPUT")), "turn never ended");
+        }
+        r.tx.send(Cmd::LoadOlder { gen: 2, limit: 100 }).unwrap();
+        let mut text = String::new();
+        r.until(30, |e| {
+            if let Event::History { result: Ok((m, _)), .. } = e { text = serde_json::to_string(m).unwrap(); true } else { false }
+        });
+        let msgs: Vec<Value> = serde_json::from_str(&text).unwrap();
+        for m in &msgs {
+            let c = m.get("content").or_else(|| m.get("reasoning")).and_then(crate::transcript::text_from_content).unwrap_or_default();
+            let c: Vec<char> = c.chars().collect();
+            let cut = c.len().saturating_sub(120);
+            println!("-- {} {}ch …{:?}", m["message_type"], c.len(), c[cut..].iter().collect::<String>());
+        }
+        assert!(text.contains("399 400"), "reply lost");
+    }
+
+    /// The whole App, real keys: two Ctrl-R mid-stream, then the reply is
+    /// complete on screen and the next message can be sent.
+    #[test]
+    #[ignore = "live App Server"]
+    fn live_app_reconnects_twice_mid_stream() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let r = Rig::new("porch-chat integration: app reconnect");
+        let reg = Registry { pin: Some(r.id.clone()), threads: vec![] };
+        let mut app = crate::app::App::new(r.tx.clone(), reg, LocalState::default(), None);
+        fn drive(r: &Rig, app: &mut crate::app::App, secs: u64, stop: &mut dyn FnMut(&Event) -> bool) -> bool {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < end {
+                let Ok(e) = r.rx.recv_timeout(Duration::from_millis(100)) else { continue };
+                if let Event::LoopStatus { gen, status } = &e { println!("{:>6.2}s gen {gen} {status}", r.t0.elapsed().as_secs_f64()) }
+                if let Event::OpenFailed { error, .. } = &e { println!("open failed {error}") }
+                let hit = stop(&e);
+                app.on_event(e);
+                if hit { return true }
+            }
+            false
+        }
+        fn text(e: &Event) -> bool {
+            matches!(e, Event::Delta { msg: SdkMsg::Text { kind: crate::transcript::Kind::Assistant, .. }, .. })
+        }
+        app.start_in(&r.id);
+        assert!(drive(&r, &mut app, 60, &mut |e| matches!(e, Event::Opened { .. })));
+        app.submit(LONG);
+        let mut n = 0;
+        assert!(drive(&r, &mut app, 120, &mut |e| { n += text(e) as u32; n > 15 }), "never streamed");
+        for i in 1..=2 {
+            println!("-- {:.2}s Ctrl-R {i}", r.t0.elapsed().as_secs_f64());
+            app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+            assert!(drive(&r, &mut app, 60, &mut |e| matches!(e, Event::Opened { .. })));
+            let mut still = false;
+            assert!(drive(&r, &mut app, 30, &mut |e| { if let Event::LoopStatus { status, .. } = e { still = loop_busy(status); true } else { false } }));
+            println!("-- still running: {still}");
+            assert!(still, "reply ended before reconnect {i}; not a mid-stream test");
+        }
+        assert!(crate::lease::acquire(&crate::lease::lock_dir(&Config::load(&config::Overrides::default()).unwrap().state_file), &r.id).is_err(), "lease lost");
+        app.submit("must be refused");
+        assert!(!app.replying());
+        assert!(drive(&r, &mut app, 180, &mut |e| matches!(e, Event::History { .. })), "no reload after the turn");
+        let all = format!("{:?}", app.rows());
+        assert!(all.contains("399 400"), "reply lost");
+        println!("-- complete, rows={}", app.rows().len());
+        app.submit("porch-chat integration check: reply with one word, no tools.");
+        let mut ok = false;
+        assert!(drive(&r, &mut app, 120, &mut |e| { if let Event::TurnDone { success, .. } = e { ok = *success; true } else { false } }));
+        assert!(ok);
+    }
+
+    #[test]
+    #[ignore = "live App Server"]
+    fn live_interrupt_stops_the_turn_and_the_next_send_works() {
+        let mut r = Rig::new("porch-chat audit: interrupt");
+        r.open(1);
+        r.send(1, LONG);
+        let mut n = 0;
+        assert!(r.until(120, |e| { if matches!(e, Event::Delta { msg: SdkMsg::Text { .. }, .. }) { n += 1 } n > 20 }), "never streamed");
+        println!("-- interrupt");
+        r.tx.send(Cmd::Interrupt { gen: 1 }).unwrap();
+        let mut done = None;
+        assert!(r.until(60, |e| { if let Event::TurnDone { success, stop_reason, .. } = e { done = Some((*success, stop_reason.clone())) } done.is_some() }), "interrupt did not settle the turn");
+        println!("-- done {done:?}");
+        assert_eq!(done.map(|d| d.0), Some(false));
+        assert!(r.until(20, |e| matches!(e, Event::LoopStatus { status, .. } if status == "WAITING_ON_INPUT")) || true);
+        r.send(1, "porch-chat audit check: reply with one word, no tools.");
+        let mut ok = false;
+        assert!(r.until(120, |e| { if let Event::TurnDone { success, .. } = e { ok = *success; true } else { false } }));
+        assert!(ok, "send after interrupt failed");
     }
 }
