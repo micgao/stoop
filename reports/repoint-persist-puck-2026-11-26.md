@@ -21,3 +21,7 @@
 1. Restart the App Server: `sudo systemctl restart letta-server`. Likely cause (inferred, not proven): at the 19:33 boot the token file was missing from /persist/puck, so ExecStartPre minted a new one and the server cached its hash. The rsync then restored the Nov 20 token, so the file and the server disagree. Then run `porch-chat --probe` to confirm.
 2. Switch nova/puck-client-env (review and merge to nixcfg main yourself). Today the token is 600 puck:puck with no micgao ACL, so micgao cannot read it. The switch makes it 640 group goodfellow and links the generated env into micgao's `~/.config/puck-chat/env`.
 3. Optional, Puck's own file: change PUCK_TOKEN_FILE in `/persist/puck/.config/puck-chat/env` to /persist/puck. It was out of scope here.
+
+## Update 2026-11-27
+- `/persist/puck/.config/puck-chat/env` was re-pointed at 2026-11-26 00:40 and now says `PUCK_TOKEN_FILE=/persist/puck/.config/letta-app-server/token`. Only `env.bak-20261122` and `env.bak-20261126-repoint` keep the `/home/puck` value.
+- `/home/puck` is gone (removed by 2026-11-26), so "only works because the old tree still exists" no longer applies, and no `rmdir` is pending.
