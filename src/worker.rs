@@ -18,6 +18,18 @@ use crate::transport::{ensure, error_text, Conn};
 pub const HISTORY_LIMIT: u64 = 100;
 const CATALOG_LIMIT: u64 = 100;
 
+/// One request on the catalog socket waits at most this long.
+#[cfg(not(test))]
+pub const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_millis(1000);
+/// A whole catalog fetch (connect, every page, every retrieve) ends by this;
+/// the worker loop is never held longer.
+#[cfg(not(test))]
+pub const CATALOG_DEADLINE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub const CATALOG_DEADLINE: Duration = Duration::from_millis(2000);
+
 #[derive(Debug)]
 pub enum Cmd {
     Catalog,
@@ -329,10 +341,38 @@ impl Worker {
     /// the pages are retrieved one by one. Listed ids are remembered so open,
     /// rename, and archive accept what the list shows; open still re-validates
     /// agent and archive state on retrieve.
+    ///
+    /// Bounded by `CATALOG_DEADLINE`: the fetch runs on a detached thread
+    /// (not a scoped one, which would have to be joined), so a server that
+    /// accepts and never answers costs the worker loop the deadline and no
+    /// more. A late result is dropped; its socket ends at the same deadline.
     fn catalog(&mut self) -> Result<Vec<Thread>, String> {
         let cfg = self.cfg.clone();
         let registry = self.registry.clone();
-        let r = self.while_servicing_live(|| Self::fetch_catalog(&cfg, &registry), drop);
+        let deadline = Instant::now() + CATALOG_DEADLINE;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::fetch_catalog(&cfg, &registry, deadline));
+        });
+        let gone = || "the thread list fetch stopped unexpectedly".to_string();
+        let r = loop {
+            if self.live.is_some() {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(TryRecvError::Disconnected) => break Err(gone()),
+                    Err(TryRecvError::Empty) if Instant::now() >= deadline => break Err(catalog_timeout()),
+                    // Keep the subscribed socket answering pings meanwhile.
+                    Err(TryRecvError::Empty) => drop(self.pump()),
+                }
+            } else {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(200))) {
+                    Ok(r) => break r,
+                    Err(RecvTimeoutError::Disconnected) => break Err(gone()),
+                    Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => break Err(catalog_timeout()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        };
         // What the list just showed: open, rename, and archive accept these
         // even when they are not registry members.
         if let Ok(threads) = &r {
@@ -341,8 +381,10 @@ impl Worker {
         r
     }
 
-    fn fetch_catalog(cfg: &Config, registry: &Registry) -> Result<Vec<Thread>, String> {
+    fn fetch_catalog(cfg: &Config, registry: &Registry, deadline: Instant) -> Result<Vec<Thread>, String> {
         let mut conn = Self::connect_to(cfg, "catalog")?;
+        conn.set_request_timeout(CATALOG_REQUEST_TIMEOUT);
+        conn.set_deadline(deadline);
         let mut drop_sink = |_m: Value| -> Option<Value> { None };
         let result = (|| {
             let (mut rows, _pages) = list_agent_catalog(&mut conn, &cfg.agent_id, &mut drop_sink)?;
@@ -358,7 +400,8 @@ impl Worker {
             Ok(catalog_threads(&rows, registry.pin.as_deref()))
         })();
         conn.close();
-        result
+        // A request cut short by the shared deadline says so, not just "timed out after 0.4s".
+        result.map_err(|e| if Instant::now() >= deadline { format!("{} ({e})", catalog_timeout()) } else { e })
     }
 
     /// SDK `resumeSession` + `bootstrapState({order:"desc", limit:100})`:
@@ -953,6 +996,11 @@ pub fn resolve_intent(rows: &[Value], agent_id: &str, members: &[String], intent
     }
 }
 
+/// The error a catalog fetch ends with when `CATALOG_DEADLINE` passes.
+fn catalog_timeout() -> String {
+    format!("timed out after {} (whole thread list)", crate::transport::secs(CATALOG_DEADLINE))
+}
+
 /// Catalog paging bound: at most this many `conversation_list` pages.
 const CATALOG_MAX_PAGES: usize = 10;
 
@@ -1380,6 +1428,11 @@ mod fake_server {
         aborts: Mutex<Vec<String>>,
         outbox: Mutex<Vec<Value>>,
         rows: Mutex<Vec<Value>>,
+        /// `conversation_list` is accepted and never answered.
+        hang_list: AtomicBool,
+        /// `conversation_list` answers full pages of new ids, this slowly (ms).
+        slow_pages_ms: AtomicUsize,
+        pages_served: AtomicUsize,
     }
 
     impl Script {
@@ -1457,6 +1510,13 @@ mod fake_server {
                         }
                     }
                     json!({"type": "conversation_messages_list_response", "request_id": id, "success": !s.fail_history.load(SeqCst), "messages": []})
+                }
+                "conversation_list" if s.hang_list.load(SeqCst) => continue,
+                "conversation_list" if s.slow_pages_ms.load(SeqCst) > 0 => {
+                    std::thread::sleep(Duration::from_millis(s.slow_pages_ms.load(SeqCst) as u64));
+                    let n = s.pages_served.fetch_add(1, SeqCst);
+                    let rows: Vec<Value> = (0..CATALOG_LIMIT).map(|i| json!({"id": format!("p{n}-{i}"), "agent_id": "agent"})).collect();
+                    json!({"type": "conversation_list_response", "request_id": id, "success": true, "conversations": rows})
                 }
                 "conversation_list" => {
                     s.wait_for_heartbeat();
@@ -1649,6 +1709,39 @@ mod fake_server {
         assert_eq!(r.s.pongs.load(SeqCst), 3);
         assert!(!r.s.dropped_to_zero.load(SeqCst));
         assert!(r.leased());
+    }
+
+    /// Hang test, worker half: a server that accepts and never answers
+    /// `conversation_list` costs one request timeout, with or without a live
+    /// session to keep servicing, and says it was a timeout and how long.
+    #[test]
+    fn hung_catalog_fails_within_the_deadline() {
+        let mut r = Rig::new("catalog-hang");
+        r.s.hang_list.store(true, SeqCst);
+        for live in [true, false] {
+            if !live {
+                r.w.live.take().unwrap().conn.close();
+            }
+            let t = Instant::now();
+            let e = r.w.catalog().unwrap_err();
+            assert!(t.elapsed() < CATALOG_DEADLINE, "live={live}: took {:?}", t.elapsed());
+            assert_eq!(e, "timed out after 1s waiting for conversation_list_response", "live={live}");
+        }
+    }
+
+    /// A server that answers, but stalls mid-paging, is cut off at the
+    /// overall deadline, not after ten slow pages.
+    #[test]
+    fn stalled_paging_ends_at_the_overall_deadline() {
+        let mut r = Rig::new("catalog-stall");
+        r.s.slow_pages_ms.store(700, SeqCst);
+        let t = Instant::now();
+        let e = r.w.catalog().unwrap_err();
+        let took = t.elapsed();
+        assert!(took >= CATALOG_DEADLINE - Duration::from_millis(100) && took < CATALOG_DEADLINE + Duration::from_millis(300), "took {took:?}");
+        assert!(e.starts_with("timed out after 2s (whole thread list)"), "{e}");
+        assert!((2..CATALOG_MAX_PAGES).contains(&r.s.pages_served.load(SeqCst)));
+        assert!(r.w.live.is_some(), "the live session survived the slow fetch");
     }
 
     #[test]

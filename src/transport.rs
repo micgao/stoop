@@ -26,6 +26,10 @@ pub struct Conn {
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
     prefix: String,
     counter: u64,
+    /// How long one `request()` waits for its response.
+    timeout: Duration,
+    /// A bound shared by every request on this socket (a whole catalog fetch).
+    deadline: Option<Instant>,
 }
 
 /// Errors are sanitized strings; they never carry the token.
@@ -61,7 +65,17 @@ impl Conn {
         }
         // SDK applyUniqueRequestIds: `${prefix}-${nonce}-${n}`.
         let nonce = format!("{:x}", std::process::id() as u64 ^ now_nanos());
-        Ok(Conn { ws, prefix: format!("{label}-{nonce}"), counter: 0 })
+        Ok(Conn { ws, prefix: format!("{label}-{nonce}"), counter: 0, timeout: REQUEST_TIMEOUT, deadline: None })
+    }
+
+    /// Per-request wait, instead of `REQUEST_TIMEOUT`.
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    /// No request on this socket waits past `deadline`.
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
     }
 
     pub fn next_request_id(&mut self, kind: &str) -> String {
@@ -111,10 +125,11 @@ impl Conn {
             }
         }
         self.send(&Value::Object(cmd))?;
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let started = Instant::now();
+        let deadline = self.deadline.map_or(started + self.timeout, |d| d.min(started + self.timeout));
         loop {
             if Instant::now() > deadline {
-                return Err(format!("timed out waiting for {response_type}"));
+                return Err(format!("timed out after {} waiting for {response_type}", secs(started.elapsed())));
             }
             let Some(msg) = self.poll()? else { continue };
             let matches = msg.get("request_id").and_then(Value::as_str) == Some(request_id.as_str())
@@ -167,6 +182,16 @@ pub fn sanitize(s: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// `10s`, `1.5s`: how long a wait lasted, for error text.
+pub fn secs(d: Duration) -> String {
+    let tenths = (d.as_millis() + 50) / 100;
+    if tenths % 10 == 0 {
+        format!("{}s", tenths / 10)
+    } else {
+        format!("{}.{}s", tenths / 10, tenths % 10)
+    }
 }
 
 pub fn now_nanos() -> u64 {

@@ -134,6 +134,8 @@ fn main() {
                     Err(mpsc::TryRecvError::Disconnected) => return Err(io::Error::other("the connection worker stopped unexpectedly")),
                 }
             }
+            // The startup catalog retry, and catalog labels that show an age.
+            dirty |= app.tick(std::time::Instant::now());
             if dirty {
                 terminal.draw(|f| app.draw(f))?;
                 dirty = false;

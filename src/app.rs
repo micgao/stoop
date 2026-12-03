@@ -1,6 +1,7 @@
 //! UI state and rendering: thread sidebar, transcript, composer, telemetry.
 
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -41,6 +42,50 @@ enum Conn {
     Connecting,
     Online,
     Offline,
+}
+
+/// What is known about the thread list. A state, not an event: a failure
+/// stays visible until a fetch succeeds.
+#[derive(Debug, Clone, PartialEq)]
+enum Catalog {
+    /// Nothing asked for yet.
+    Unknown,
+    /// No good list yet and a fetch is in flight; `retry` once the automatic
+    /// startup retry is in play (including its backoff).
+    Loading { since: Instant, retry: bool },
+    Ready { at: Instant },
+    /// No good list yet, and the last fetch failed.
+    Failed { at: Instant, error: String },
+    /// A refresh failed over an earlier good list, which stays shown;
+    /// `since` is when that list was fetched.
+    Stale { since: Instant, error: String },
+}
+
+/// Loading longer than this is said on the no-thread screen.
+const CATALOG_SLOW: Duration = Duration::from_secs(3);
+/// The one automatic retry of a failed startup fetch waits this long.
+#[cfg(not(test))]
+const CATALOG_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const CATALOG_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// One half of a Ctrl-R reconnect.
+#[derive(Debug, Clone, PartialEq)]
+enum Half {
+    Pending,
+    Done,
+    Failed(String),
+}
+
+/// A Ctrl-R in progress: it is not "reconnected" until both halves resolve,
+/// and each is reported on its own.
+#[derive(Debug)]
+struct Reconnect {
+    /// The reopen's generation and outcome; `None` when no thread was open.
+    chat: Option<(u64, Half)>,
+    /// The catalog request this reconnect sent (its `catalog_sent` number).
+    threads_seq: u64,
+    threads: Half,
 }
 
 /// A draft waiting for its new thread; it may only go to that thread.
@@ -118,6 +163,17 @@ pub struct App {
     usage_stale: bool,
     notice: Option<(String, bool)>,
     scroll_back: usize,
+    catalog: Catalog,
+    /// `Cmd::Catalog`s sent and `Event::Catalog`s received. The worker
+    /// answers each request once, in order, within its deadline.
+    catalog_sent: u64,
+    catalog_seen: u64,
+    /// The automatic startup retry: when it fires, and whether it was used.
+    catalog_retry_at: Option<Instant>,
+    catalog_retried: bool,
+    reconnect: Option<Reconnect>,
+    /// Catalog label at the last draw; `tick` redraws when it changes.
+    catalog_drawn: String,
     pub quit: bool,
 }
 
@@ -167,12 +223,107 @@ impl App {
             usage_stale: false,
             notice: None,
             scroll_back: 0,
+            catalog: Catalog::Unknown,
+            catalog_sent: 0,
+            catalog_seen: 0,
+            catalog_retry_at: None,
+            catalog_retried: false,
+            reconnect: None,
+            catalog_drawn: String::new(),
             quit: false,
         }
     }
 
     pub fn start(&mut self) {
+        self.request_catalog();
+    }
+
+    /// Every catalog fetch goes through here, so the state machine sees it.
+    fn request_catalog(&mut self) {
+        self.catalog_sent += 1;
+        // Any fetch supersedes a pending automatic retry.
+        self.catalog_retry_at = None;
+        if matches!(self.catalog, Catalog::Unknown | Catalog::Failed { .. }) {
+            self.catalog = Catalog::Loading { since: Instant::now(), retry: false };
+        }
         let _ = self.tx.send(Cmd::Catalog);
+    }
+
+    /// Time passing: fires the startup retry when its backoff is over, and
+    /// says whether anything on screen changed (a retry, or a catalog label
+    /// that shows an age).
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if self.catalog_retry_at.is_some_and(|at| now >= at) {
+            self.request_catalog();
+            changed = true;
+        }
+        changed || self.catalog_label(now) != self.catalog_drawn
+    }
+
+    fn catalog_label(&self, now: Instant) -> String {
+        let refreshing = self.catalog_seen < self.catalog_sent;
+        match &self.catalog {
+            Catalog::Unknown => "threads: —".into(),
+            Catalog::Loading { since, retry } => {
+                let base = if *retry { "threads: retrying" } else { "threads: loading" };
+                let waited = now.saturating_duration_since(*since);
+                if waited >= CATALOG_SLOW { format!("{base} {}", age(waited)) } else { base.into() }
+            }
+            Catalog::Ready { .. } => "threads: ok".into(),
+            Catalog::Failed { .. } => "threads: failed — Ctrl-R retries".into(),
+            Catalog::Stale { since, .. } if refreshing => format!("threads: stale {}, refreshing…", age(now.saturating_duration_since(*since))),
+            Catalog::Stale { since, .. } => format!("threads: stale {} — Ctrl-R retries both", age(now.saturating_duration_since(*since))),
+        }
+    }
+
+    /// The reconnect line: each half on its own, "reconnected" only once
+    /// both resolved. Clears the reconnect when it is over.
+    fn report_reconnect(&mut self) {
+        let Some(r) = &self.reconnect else { return };
+        let half = |h: &Half, ok: &str, busy: &str| match h {
+            Half::Pending => busy.to_string(),
+            Half::Done => ok.to_string(),
+            Half::Failed(e) => format!("failed ({e})"),
+        };
+        let mut parts = Vec::new();
+        if let Some((_, h)) = &r.chat {
+            parts.push(format!("chat: {}", half(h, "reconnected", "reconnecting…")));
+        }
+        parts.push(format!("threads: {}", half(&r.threads, "ok", "loading…")));
+        let halves: Vec<&Half> = r.chat.iter().map(|(_, h)| h).chain([&r.threads]).collect();
+        let failed = halves.iter().any(|h| matches!(h, Half::Failed(_)));
+        let done = halves.iter().all(|h| **h != Half::Pending);
+        drop(halves);
+        let mut line = parts.join(" · ");
+        if failed {
+            line.push_str(" — Ctrl-R retries");
+        }
+        self.note(line, failed);
+        if done {
+            self.reconnect = None;
+        }
+    }
+
+    /// A catalog answer arrived (`catalog_seen` already counts it): if it is
+    /// the one an in-progress reconnect asked for, that half resolved.
+    fn reconnect_threads(&mut self, h: Half) {
+        if let Some(r) = &mut self.reconnect {
+            if r.threads == Half::Pending && self.catalog_seen >= r.threads_seq {
+                r.threads = h;
+                self.report_reconnect();
+            }
+        }
+    }
+
+    /// The reopen of an in-progress reconnect resolved.
+    fn reconnect_chat(&mut self, gen: u64, h: Half) {
+        if let Some(Reconnect { chat: Some((g, half)), .. }) = &mut self.reconnect {
+            if *g == gen {
+                *half = h;
+                self.report_reconnect();
+            }
+        }
     }
 
     fn begin_intent(&mut self, title: String) -> Result<(), String> {
@@ -304,6 +455,8 @@ impl App {
             return;
         }
         self.gen += 1;
+        // A reconnect's reopen is superseded (Ctrl-R records a new one after this).
+        self.reconnect = None;
         self.loading_history = false; // outstanding history belongs to the old generation
         if self.current.as_deref() != Some(id.as_str()) {
             // Another thread: its tokens are not this thread's.
@@ -329,6 +482,9 @@ impl App {
     pub fn on_event(&mut self, e: Event) {
         match e {
             Event::Catalog(Ok(threads)) => {
+                self.catalog_seen += 1;
+                self.catalog = Catalog::Ready { at: Instant::now() };
+                self.catalog_retry_at = None;
                 self.threads = threads;
                 if !self.initial_open_done {
                     self.initial_open_done = true;
@@ -348,12 +504,36 @@ impl App {
                     self.recover_abandoned();
                 }
                 self.sync_selection();
+                self.reconnect_threads(Half::Done);
             }
             Event::Catalog(Err(e)) => {
-                if !self.can_send {
-                    self.conn = Conn::Offline;
+                self.catalog_seen += 1;
+                let now = Instant::now();
+                let in_flight = self.catalog_seen < self.catalog_sent;
+                let mut retrying = false;
+                self.catalog = match std::mem::replace(&mut self.catalog, Catalog::Unknown) {
+                    // Keep the last good list on screen, marked stale; never blank it.
+                    Catalog::Ready { at: since } | Catalog::Stale { since, .. } => Catalog::Stale { since, error: e.clone() },
+                    // Another fetch is still out: its answer decides.
+                    loading @ Catalog::Loading { .. } if in_flight => loading,
+                    // The startup fetch failed: retry once on its own.
+                    Catalog::Loading { since, .. } if !self.catalog_retried => {
+                        self.catalog_retried = true;
+                        self.catalog_retry_at = Some(now + CATALOG_RETRY_BACKOFF);
+                        retrying = true;
+                        Catalog::Loading { since, retry: true }
+                    }
+                    _ => Catalog::Failed { at: now, error: e.clone() },
+                };
+                if retrying {
+                    self.note(format!("thread list: {e} — retrying in {}", age(CATALOG_RETRY_BACKOFF)), true);
+                } else {
+                    if !self.can_send {
+                        self.conn = Conn::Offline;
+                    }
+                    self.note(format!("thread list: {e} — Ctrl-R to retry"), true);
                 }
-                self.note(format!("thread list: {e} — Ctrl-R to retry"), true);
+                self.reconnect_threads(Half::Failed(e));
             }
             Event::Opening { gen } if gen == self.gen => self.conn = Conn::Connecting,
             Event::Opened { gen, conversation_id, model, context_window, messages, has_more } if gen == self.gen => {
@@ -389,6 +569,7 @@ impl App {
                         self.send_existing(f.text, f.otid);
                     }
                 }
+                self.reconnect_chat(gen, Half::Done);
             }
             Event::Created(Ok(id)) => {
                 self.creating = false;
@@ -448,6 +629,7 @@ impl App {
                     self.try_reconcile();
                 }
                 self.note(format!("reconnect failed: {error} — still on the previous connection (Ctrl-R to retry)"), true);
+                self.reconnect_chat(gen, Half::Failed(format!("{error}; still on the previous connection")));
             }
             Event::OpenFailed { gen, error, .. } if gen == self.gen => {
                 self.first_send = None;
@@ -455,6 +637,7 @@ impl App {
                 self.conn = Conn::Offline;
                 self.can_send = false;
                 self.note(format!("open failed: {error} — Ctrl-R to retry (draft kept)"), true);
+                self.reconnect_chat(gen, Half::Failed(error));
             }
             Event::Delta { gen, msg } if gen == self.gen => match &msg {
                 SdkMsg::Retry { reason, attempt, max_attempts, .. } => {
@@ -493,7 +676,7 @@ impl App {
                     self.note(format!("turn failed: {why}"), true);
                 }
                 // Refresh the catalog so the thread's order/title follow.
-                let _ = self.tx.send(Cmd::Catalog);
+                self.request_catalog();
             }
             Event::SendFailed { gen, error } if gen == self.gen => {
                 self.turn_running = false;
@@ -552,7 +735,7 @@ impl App {
                     t.title = title;
                 }
                 self.note("renamed", false);
-                let _ = self.tx.send(Cmd::Catalog);
+                self.request_catalog();
             }
             Event::Renamed(Err(e)) => self.note(format!("rename failed: {e}"), true),
             Event::Archived(Ok(id)) => {
@@ -564,7 +747,7 @@ impl App {
                         self.open(pin);
                     }
                 }
-                let _ = self.tx.send(Cmd::Catalog);
+                self.request_catalog();
             }
             Event::Archived(Err(e)) => self.note(format!("archive failed: {e}"), true),
             Event::Notice(s) => self.note(s, false),
@@ -605,6 +788,7 @@ impl App {
         }
         self.initial_open_done = true;
         self.gen += 1;
+        self.reconnect = None;
         self.current = None;
         self.new_thread_mode = true;
         self.attached = false;
@@ -674,7 +858,7 @@ impl App {
         if !self.registry.threads.contains(&id) {
             self.registry.threads.push(id.clone());
         }
-        let _ = self.tx.send(Cmd::Catalog);
+        self.request_catalog();
         if let Some(f) = self.first_send.as_mut() {
             f.target = Some(id.clone());
             self.open(id);
@@ -868,7 +1052,11 @@ impl App {
                     self.in_flight = None;
                     self.open(id);
                 }
-                let _ = self.tx.send(Cmd::Catalog);
+                // Not "reconnected" until both halves resolve; each is reported.
+                let chat = self.current.is_some().then_some((self.gen, Half::Pending));
+                self.request_catalog();
+                self.reconnect = Some(Reconnect { chat, threads_seq: self.catalog_sent, threads: Half::Pending });
+                self.report_reconnect();
             }
             (KeyCode::Esc, _) if self.turn_running || self.reattached => {
                 self.note("stopping…", false);
@@ -921,6 +1109,7 @@ impl App {
     }
 
     pub fn draw(&mut self, f: &mut Frame) {
+        self.catalog_drawn = self.catalog_label(Instant::now());
         let area = f.area();
         f.render_widget(Block::default().style(Style::default().bg(CHARCOAL).fg(CREAM)), area);
         let status_lines = self.status_lines(area.width as usize);
@@ -968,8 +1157,15 @@ impl App {
             })
             .collect();
         let border = if self.focus == Focus::Sidebar { AMBER } else { CHARCOAL3 };
+        let now = Instant::now();
+        let title = match &self.catalog {
+            Catalog::Ready { .. } => " threads ".to_string(),
+            Catalog::Stale { since, .. } => format!(" threads · stale {} ", age(now.saturating_duration_since(*since))),
+            Catalog::Failed { .. } => " threads · failed ".to_string(),
+            Catalog::Unknown | Catalog::Loading { .. } => " threads · loading… ".to_string(),
+        };
         let list = List::new(items)
-            .block(Block::default().borders(Borders::RIGHT).border_style(Style::default().fg(border)).title(" threads "))
+            .block(Block::default().borders(Borders::RIGHT).border_style(Style::default().fg(border)).title(title))
             .style(Style::default().bg(CHARCOAL2))
             .highlight_style(Style::default().bg(CHARCOAL3).add_modifier(Modifier::BOLD));
         f.render_stateful_widget(list, r, &mut self.list);
@@ -1045,7 +1241,21 @@ impl App {
     /// the terminal cursor belongs at the end of the text.
     fn composer_view(&self) -> (String, String, Color, bool) {
         let border = if self.focus == Focus::Composer { AMBER } else { CHARCOAL3 };
-        let title = if self.turn_running {
+        // No thread and not new-thread mode: say what the thread list is
+        // doing instead of looking like new-thread mode (Enter would not
+        // create a thread here anyway).
+        let waiting = self.current.is_none() && !self.new_thread_mode && !self.turn_running && !self.reattached && !self.attached && !self.creating && !self.resolving;
+        let waited = |since: &Instant| Instant::now().saturating_duration_since(*since);
+        let catalog_title = match &self.catalog {
+            _ if !waiting => None,
+            Catalog::Loading { retry: true, since } => Some(format!(" thread list failed once; retrying… {} · draft kept · Ctrl-R retries ", age(waited(since)))),
+            Catalog::Loading { since, .. } if waited(since) >= CATALOG_SLOW => Some(format!(" still loading the thread list… {} · draft kept · Ctrl-R retries ", age(waited(since)))),
+            Catalog::Failed { error, .. } => Some(format!(" thread list failed: {} · draft kept · Ctrl-R retries ", one_line(error, 60))),
+            _ => None,
+        };
+        let title = if let Some(t) = &catalog_title {
+            t.as_str()
+        } else if self.turn_running {
             " puck is replying… · Esc stops "
         } else if self.reattached {
             " puck is replying… · Esc stops "
@@ -1125,7 +1335,7 @@ impl App {
             None => "cost —".into(),
         };
         let loop_s = self.loop_status.clone().map(|s| s.to_lowercase()).unwrap_or_default();
-        let mut parts = vec![conn, format!("{model}{stale}"), ctx, tokens, cost];
+        let mut parts = vec![conn, self.catalog_label(Instant::now()), format!("{model}{stale}"), ctx, tokens, cost];
         if !loop_s.is_empty() {
             parts.push(loop_s);
         }
@@ -1179,6 +1389,15 @@ pub fn history_header(has_more: bool, limit: u64, loading: bool) -> Option<Strin
         Some(format!("history bounded: showing the newest {} messages (web cap)", fmt_thousands(limit)))
     } else {
         Some(format!("… showing the newest {limit} messages · Ctrl-O loads older"))
+    }
+}
+
+/// Coarse age for status text: `45s`, `12m`, `3h`.
+fn age(d: Duration) -> String {
+    match d.as_secs() {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h", s / 3600),
     }
 }
 
@@ -2049,5 +2268,335 @@ mod audit_tests {
         assert_eq!(wrap("  if a:\n      b", 20), vec!["  if a:", "      b"]);
         assert_eq!(wrap("  aaa bbb", 8), vec!["  aaa", "bbb"]);
         assert!(wrap("      0123456789", 8).iter().all(|l| l.len() <= 8));
+    }
+}
+
+/// Acceptance tests for the catalog fix (porch-catalog-fix design): the real
+/// App and Worker over a stub App Server whose `conversation_list` is scripted.
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::worker::{Worker, CATALOG_DEADLINE};
+    use crossterm::event::{KeyCode as C, KeyEvent as K, KeyModifiers as M};
+    use serde_json::{json, Value};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    #[derive(Clone)]
+    enum List {
+        /// Accept and never answer.
+        Hang,
+        /// `success: false`.
+        Error,
+        /// These ids, all the bound agent's, unarchived.
+        Rows(Vec<&'static str>),
+    }
+
+    /// `conversation_list` call n follows `script[n]` (the last entry
+    /// repeats); every other request fails at once.
+    fn stub(script: Arc<Mutex<Vec<List>>>, lists: Arc<AtomicUsize>) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for tcp in l.incoming().flatten() {
+                let (script, lists) = (script.clone(), lists.clone());
+                std::thread::spawn(move || {
+                    let Ok(mut ws) = tungstenite::accept(tcp) else { return };
+                    loop {
+                        let m: Value = match ws.read() {
+                            Ok(tungstenite::Message::Text(t)) => serde_json::from_str(&t).unwrap(),
+                            Ok(tungstenite::Message::Close(_)) | Err(_) => return,
+                            Ok(_) => continue,
+                        };
+                        let (kind, id) = (m["type"].as_str().unwrap_or("").to_string(), m["request_id"].clone());
+                        let reply = if kind == "conversation_list" {
+                            let n = lists.fetch_add(1, SeqCst);
+                            let step = { let s = script.lock().unwrap(); s[n.min(s.len() - 1)].clone() };
+                            match step {
+                                List::Hang => continue,
+                                List::Error => json!({"type": "conversation_list_response", "request_id": id, "success": false, "error": "list exploded"}),
+                                List::Rows(ids) => json!({"type": "conversation_list_response", "request_id": id, "success": true,
+                                    "conversations": ids.iter().map(|i| json!({"id": i, "agent_id": "agent", "archived": false})).collect::<Vec<_>>()}),
+                            }
+                        } else {
+                            json!({"type": format!("{kind}_response"), "request_id": id, "success": false, "error": "stub"})
+                        };
+                        if ws.send(tungstenite::Message::text(reply.to_string())).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    struct E2e {
+        app: App,
+        cmds: mpsc::Receiver<Cmd>,
+        worker: mpsc::Sender<Cmd>,
+        events: mpsc::Receiver<Event>,
+        /// Threads the app asked the worker to open, in order.
+        opens: Vec<String>,
+        script: Arc<Mutex<Vec<List>>>,
+        lists: Arc<AtomicUsize>,
+        dir: std::path::PathBuf,
+    }
+
+    impl E2e {
+        fn new(tag: &str, script: Vec<List>, remembered: Option<&str>) -> E2e {
+            let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-state")).join(format!("catalog-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("token"), "t").unwrap();
+            let script = Arc::new(Mutex::new(script));
+            let lists = Arc::new(AtomicUsize::new(0));
+            let cfg = Config {
+                ws_url: stub(script.clone(), lists.clone()),
+                token_file: dir.join("token"),
+                agent_id: "agent".into(),
+                porch_conversation_id: None,
+                registry_file: dir.join("none"),
+                state_file: dir.join("state.json"),
+                permission_mode: None,
+            };
+            let registry = Registry { pin: Some("pin".into()), threads: vec![] };
+            let (worker, wrx) = mpsc::channel();
+            let (etx, events) = mpsc::channel();
+            let w = Worker::new(cfg, registry.clone(), None, wrx, etx);
+            std::thread::spawn(move || w.run());
+            let (atx, cmds) = mpsc::channel();
+            let mut state = LocalState::default();
+            state.last_conversation_id = remembered.map(str::to_string);
+            let app = App::new(atx, registry, state, Some(dir.join("state.json")));
+            E2e { app, cmds, worker, events, opens: vec![], script, lists, dir }
+        }
+
+        /// The main loop, headless: app commands to the worker, worker events
+        /// to the app, time to `tick`. No keys unless the test presses them.
+        fn run(&mut self, limit: Duration, done: impl Fn(&E2e) -> bool) -> bool {
+            let end = Instant::now() + limit;
+            loop {
+                for c in self.cmds.try_iter() {
+                    if let Cmd::Open { conversation_id, .. } = &c {
+                        self.opens.push(conversation_id.clone());
+                    }
+                    let _ = self.worker.send(c);
+                }
+                if done(self) {
+                    return true;
+                }
+                if Instant::now() >= end {
+                    return false;
+                }
+                if let Ok(e) = self.events.recv_timeout(Duration::from_millis(10)) {
+                    self.app.on_event(e);
+                }
+                self.app.tick(Instant::now());
+            }
+        }
+
+        fn ctrl_r(&mut self) {
+            self.app.on_key(K::new(C::Char('r'), M::CONTROL));
+        }
+
+        fn label(&self) -> String {
+            self.app.catalog_label(Instant::now())
+        }
+
+        fn composer_title(&self) -> String {
+            self.app.composer_view().1
+        }
+    }
+
+    impl Drop for E2e {
+        fn drop(&mut self) {
+            let _ = self.worker.send(Cmd::Quit);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn failed(a: &App) -> bool {
+        matches!(a.catalog, Catalog::Failed { .. })
+    }
+
+    /// Hang test: the server accepts and never answers `conversation_list`.
+    /// The failure surfaces within the deadline, the state ends Failed (after
+    /// the one startup retry, also hung), and Ctrl-R retries.
+    #[test]
+    fn hung_catalog_surfaces_a_failure_within_the_deadline_and_ctrl_r_retries() {
+        let mut t = E2e::new("hang", vec![List::Hang], None);
+        t.app.start();
+        assert!(matches!(t.app.catalog, Catalog::Loading { retry: false, .. }));
+        let started = Instant::now();
+        assert!(t.run(CATALOG_DEADLINE, |t| matches!(t.app.catalog, Catalog::Loading { retry: true, .. })), "no failure within the deadline");
+        assert!(started.elapsed() < CATALOG_DEADLINE);
+        assert!(t.app.notice_text().unwrap().contains("timed out after 1s"), "{:?}", t.app.notice_text());
+        assert!(t.label().starts_with("threads: retrying"));
+
+        assert!(t.run(CATALOG_DEADLINE + CATALOG_RETRY_BACKOFF + Duration::from_millis(500), |t| failed(&t.app)));
+        let Catalog::Failed { error, .. } = &t.app.catalog else { unreachable!() };
+        assert_eq!(error, "timed out after 1s waiting for conversation_list_response");
+        assert_eq!(t.lists.load(SeqCst), 2, "one fetch and one automatic retry");
+        assert_eq!(t.label(), "threads: failed — Ctrl-R retries");
+        assert!(t.composer_title().contains("thread list failed: timed out after 1s"), "{}", t.composer_title());
+        // Failed is a resting state: nothing retries on its own any more.
+        assert!(!t.run(Duration::from_millis(500), |t| t.lists.load(SeqCst) > 2));
+        assert!(failed(&t.app));
+
+        *t.script.lock().unwrap() = vec![List::Rows(vec!["pin", "conv-9"])];
+        t.ctrl_r();
+        assert!(matches!(t.app.catalog, Catalog::Loading { .. }));
+        assert!(t.run(CATALOG_DEADLINE, |t| matches!(t.app.catalog, Catalog::Ready { .. })));
+        assert_eq!(t.app.thread_ids(), ["pin", "conv-9"]);
+        assert_eq!(t.label(), "threads: ok");
+        assert!(t.run(Duration::from_secs(1), |t| t.opens == ["pin"]), "the pin opens once the list is back: {:?}", t.opens);
+    }
+
+    /// Error test: the server answers `conversation_list` with an error. The
+    /// failure is a state: it outlives any notice and holds until a fetch
+    /// succeeds.
+    #[test]
+    fn catalog_error_stays_visible_until_a_fetch_succeeds() {
+        let mut t = E2e::new("error", vec![List::Error], None);
+        t.app.start();
+        assert!(t.run(CATALOG_DEADLINE * 2, |t| failed(&t.app)));
+        assert_eq!(t.lists.load(SeqCst), 2);
+        let Catalog::Failed { error, .. } = &t.app.catalog else { unreachable!() };
+        assert_eq!(error, "conversation_list: list exploded");
+
+        t.app.note("something unrelated", false);
+        assert_eq!(t.label(), "threads: failed — Ctrl-R retries");
+        assert!(t.composer_title().contains("thread list failed: conversation_list: list exploded"));
+        assert!(!t.composer_title().contains("new thread"));
+        t.app.submit("hello");
+        assert!(!t.cmds.try_iter().any(|c| matches!(c, Cmd::Create { .. })));
+
+        // Failing again keeps it failed (no second automatic retry)...
+        t.ctrl_r();
+        assert!(t.run(CATALOG_DEADLINE, |t| failed(&t.app)));
+        assert_eq!(t.lists.load(SeqCst), 3);
+        // ...and the first success clears it.
+        *t.script.lock().unwrap() = vec![List::Rows(vec!["pin"])];
+        t.ctrl_r();
+        assert!(t.run(CATALOG_DEADLINE, |t| matches!(t.app.catalog, Catalog::Ready { .. })));
+        assert_eq!(t.label(), "threads: ok");
+    }
+
+    /// conv-436 regression: a remembered conversation, an initial catalog
+    /// that hangs, a retry that answers. The remembered thread opens with
+    /// no key pressed.
+    #[test]
+    fn remembered_thread_opens_after_a_hung_startup_catalog() {
+        let mut t = E2e::new("conv-436", vec![List::Hang, List::Rows(vec!["pin", "conv-436"])], Some("conv-436"));
+        t.app.start();
+        assert!(t.run(CATALOG_DEADLINE * 2 + CATALOG_RETRY_BACKOFF, |t| !t.opens.is_empty()), "nothing opened; catalog {:?}", t.app.catalog);
+        assert_eq!(t.opens, ["conv-436"]);
+        assert_eq!(t.app.current_id().as_deref(), Some("conv-436"));
+        assert_eq!(t.lists.load(SeqCst), 2);
+        assert!(matches!(t.app.catalog, Catalog::Ready { .. }));
+    }
+
+    fn thread(id: &str) -> Thread {
+        Thread { id: id.into(), title: id.into(), pinned: id == "pin", last_message_at: None }
+    }
+
+    fn app(tag: &str) -> (App, mpsc::Receiver<Cmd>) {
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-state")).join(format!("catalog-{tag}-{}", std::process::id()));
+        let (tx, rx) = mpsc::channel();
+        let reg = Registry { pin: Some("pin".into()), threads: vec![] };
+        (App::new(tx, reg, LocalState::default(), Some(dir.join("state.json"))), rx)
+    }
+
+    fn opened(a: &mut App) {
+        let gen = a.gen;
+        let id = a.current.clone().unwrap();
+        a.on_event(Event::Opened { gen, conversation_id: id, model: None, context_window: None, messages: vec![], has_more: false });
+    }
+
+    fn screen(a: &mut App) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        t.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect()
+    }
+
+    /// Split reconnect: Open succeeds, the catalog fails. Chat stays usable,
+    /// the last good list stays (marked stale), and the notice names both
+    /// halves. An older refresh still in flight does not answer for Ctrl-R's.
+    #[test]
+    fn split_reconnect_keeps_chat_marks_the_list_stale_and_names_both_halves() {
+        let (mut a, rx) = app("split");
+        a.start();
+        a.on_event(Event::Catalog(Ok(vec![thread("pin"), thread("conv-9")])));
+        opened(&mut a);
+        a.on_event(Event::Renamed(Ok(("conv-9".into(), "Nine".into())))); // sends a refresh, still in flight
+        rx.try_iter().count();
+
+        a.on_key(K::new(C::Char('r'), M::CONTROL));
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::Open { .. }, Cmd::Catalog]));
+        assert_eq!(a.notice_text().unwrap(), "chat: reconnecting… · threads: loading…");
+        opened(&mut a);
+        assert_eq!(a.notice_text().unwrap(), "chat: reconnected · threads: loading…", "not reconnected until both halves resolve");
+        a.on_event(Event::Catalog(Ok(vec![thread("pin"), thread("conv-9")]))); // the rename's refresh
+        assert_eq!(a.notice_text().unwrap(), "chat: reconnected · threads: loading…");
+        a.on_event(Event::Catalog(Err("timed out after 10s waiting for conversation_list_response".into())));
+
+        assert_eq!(a.notice_text().unwrap(), "chat: reconnected · threads: failed (timed out after 10s waiting for conversation_list_response) — Ctrl-R retries");
+        assert!(a.can_send && a.conn == Conn::Online, "a catalog failure must not roll back a good open");
+        assert_eq!(a.thread_ids(), ["pin", "conv-9"], "the last good list stays");
+        assert!(matches!(a.catalog, Catalog::Stale { .. }));
+        assert!(a.catalog_label(Instant::now()).starts_with("threads: stale 0s — Ctrl-R retries both"));
+        let s = screen(&mut a);
+        assert!(s.contains("threads · stale") && s.contains("threads: stale"), "sidebar and status line mark it stale");
+        a.submit("still works");
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::Send { .. })));
+        // A later note does not unmark it.
+        a.note("x", false);
+        assert!(a.catalog_label(Instant::now()).starts_with("threads: stale"));
+    }
+
+    /// The other split: the catalog answers, the reopen fails. A good list
+    /// must not mask the failed chat half.
+    #[test]
+    fn split_reconnect_reports_a_failed_chat_half_over_a_good_list() {
+        let (mut a, rx) = app("split-chat");
+        a.start();
+        a.on_event(Event::Catalog(Ok(vec![thread("pin")])));
+        opened(&mut a);
+        a.on_key(K::new(C::Char('r'), M::CONTROL));
+        rx.try_iter().count();
+        let gen = a.gen;
+        a.on_event(Event::OpenFailed { gen, error: "runtime_start: no".into(), kept: None });
+        assert_eq!(a.notice_text().unwrap(), "chat: failed (runtime_start: no) · threads: loading… — Ctrl-R retries");
+        a.on_event(Event::Catalog(Ok(vec![thread("pin")])));
+        assert_eq!(a.notice_text().unwrap(), "chat: failed (runtime_start: no) · threads: ok — Ctrl-R retries");
+        assert!(a.notice.as_ref().unwrap().1, "shown as an error");
+    }
+
+    /// The no-thread screen says the list is loading, retrying, or failed,
+    /// rather than presenting as new-thread mode; Enter still never creates.
+    #[test]
+    fn no_thread_screen_says_what_the_thread_list_is_doing() {
+        let (mut a, rx) = app("empty");
+        a.start();
+        assert_eq!(a.composer_view().1, " connecting… ", "a fast start looks as before");
+        a.catalog = Catalog::Loading { since: Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), retry: false };
+        assert!(a.composer_view().1.starts_with(" still loading the thread list… 5s"), "{}", a.composer_view().1);
+        assert!(a.tick(Instant::now()), "an age on screen asks for a redraw");
+
+        a.on_event(Event::Catalog(Err("timed out after 10s waiting for conversation_list_response".into())));
+        assert!(a.composer_view().1.starts_with(" thread list failed once; retrying…"), "{}", a.composer_view().1);
+        rx.try_iter().count();
+        assert!(a.tick(Instant::now() + CATALOG_RETRY_BACKOFF), "the retry fires after its backoff");
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [Cmd::Catalog]));
+        a.on_event(Event::Catalog(Err("conversation_list: list exploded".into())));
+        assert!(a.composer_view().1.starts_with(" thread list failed: conversation_list: list exploded"));
+        assert!(!a.composer_view().1.contains("new thread"));
+        a.submit("hello");
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::Create { .. })));
+        a.tick(Instant::now() + Duration::from_secs(60));
+        assert!(rx.try_iter().next().is_none(), "no second automatic retry");
     }
 }
