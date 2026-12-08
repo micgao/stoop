@@ -2,6 +2,7 @@
 //! the loopback App Server. See DESIGN.md.
 
 mod app;
+#[allow(dead_code)] mod display;
 mod approval;
 mod config;
 mod lease;

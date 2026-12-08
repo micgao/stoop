@@ -17,10 +17,38 @@
           mainProgram = "stoop-chat";
         };
       };
+      # The GPUI front-end: same crate, the `gpui-ui` feature, binary
+      # stoop-gpui. Native set is the verified gpui-porch set (porch
+      # flake.nix); GPUI dlopens several of these at runtime, so the
+      # wrapper puts them on LD_LIBRARY_PATH.
+      gpuiLibs = pkgs: with pkgs; [
+        libxkbcommon wayland fontconfig freetype openssl alsa-lib
+        libxcb libx11 vulkan-loader zlib zstd bzip2 expat brotli
+        libxau libxdmcp
+      ];
+      mkStoopGpui = pkgs: pkgs.rustPlatform.buildRustPackage {
+        pname = "stoop-gpui";
+        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+        src = pkgs.lib.cleanSource ./.;
+        cargoLock.lockFile = ./Cargo.lock;
+        buildFeatures = [ "gpui-ui" ];
+        cargoBuildFlags = [ "--bin" "stoop-gpui" ];
+        nativeBuildInputs = with pkgs; [ pkg-config cmake makeWrapper ];
+        buildInputs = gpuiLibs pkgs;
+        postFixup = ''
+          wrapProgram $out/bin/stoop-gpui \
+            --set LD_LIBRARY_PATH "${pkgs.lib.makeLibraryPath (gpuiLibs pkgs)}"
+        '';
+        meta = {
+          description = "Standalone household chat client for Puck (GPUI)";
+          mainProgram = "stoop-gpui";
+        };
+      };
     in
     {
       packages = forAll (pkgs: rec {
         stoop-chat = mkStoopChat pkgs;
+        stoop-gpui = mkStoopGpui pkgs;
         # Break-glass binary: static musl (x86_64-unknown-linux-musl on
         # x86_64), no dynamic dependencies. The musl toolchain is nixpkgs
         # pkgsStatic (substituted from the binary cache, not built).
