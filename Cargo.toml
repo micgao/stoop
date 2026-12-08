@@ -1,12 +1,12 @@
 [package]
-name = "porch-chat"
+name = "stoop-chat"
 version = "0.1.0"
 edition = "2021"
 description = "Standalone household terminal client for Puck over the loopback App Server (spike)."
 publish = false
 
 [[bin]]
-name = "porch-chat"
+name = "stoop-chat"
 path = "src/main.rs"
 
 [dependencies]

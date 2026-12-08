@@ -1,10 +1,10 @@
-//! One live doorway per conversation across porch-chat instances: a local
+//! One live doorway per conversation across stoop-chat instances: a local
 //! advisory lock (`flock` via std `File::try_lock`) per conversation id.
 //!
 //! The worker takes the lease before a send (or an approval recovery) and
 //! holds it through the turn and its final cleanup; dropping the `Lease`
 //! releases it, and the kernel releases it if the process dies. This only
-//! coordinates porch-chat copies on this host. The web chat, Letta Code and
+//! coordinates stoop-chat copies on this host. The web chat, Letta Code and
 //! headless jobs are not covered (DESIGN.md: they are put in history-only
 //! mode before ownership transfers).
 
@@ -20,7 +20,7 @@ pub struct Lease {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LeaseError {
-    /// Another porch-chat holds this conversation's send.
+    /// Another stoop-chat holds this conversation's send.
     Held,
     Io(String),
 }
@@ -28,7 +28,7 @@ pub enum LeaseError {
 impl std::fmt::Display for LeaseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LeaseError::Held => write!(f, "another porch-chat holds this conversation's send"),
+            LeaseError::Held => write!(f, "another stoop-chat holds this conversation's send"),
             LeaseError::Io(e) => write!(f, "send lock unavailable: {e}"),
         }
     }
@@ -70,10 +70,10 @@ mod tests {
 
     #[test]
     fn second_holder_is_refused_until_release() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-lease-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-lease-{}", std::process::id()));
         let a = acquire(&dir, "local-conv-1").unwrap();
         // flock is per open file description: a second open conflicts even
-        // within one process, exactly like a second porch-chat instance.
+        // within one process, exactly like a second stoop-chat instance.
         assert_eq!(acquire(&dir, "local-conv-1").unwrap_err(), LeaseError::Held);
         // Other conversations are independent.
         let other = acquire(&dir, "local-conv-2").unwrap();

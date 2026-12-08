@@ -12,9 +12,9 @@ Run on the App Server host. The Rust adapter connects directly to `ws://127.0.0.
 
 ## Build, install, and break-glass
 
-The standalone TUI is the break-glass command. Build a locked release for the household Linux architecture with a Rust musl target, provisionally `x86_64-unknown-linux-musl`, and a pure-Rust WebSocket transport. Verify the binary has no dynamic dependencies and smoke-test in the household terminal. Install as `~/.local/bin/porch-chat`, keep a previous build for rollback, and provision local agent, thread pin, and token-file settings independently of the web service’s environment.
+The standalone TUI is the break-glass command. Build a locked release for the household Linux architecture with a Rust musl target, provisionally `x86_64-unknown-linux-musl`, and a pure-Rust WebSocket transport. Verify the binary has no dynamic dependencies and smoke-test in the household terminal. Install as `~/.local/bin/stoop-chat`, keep a previous build for rollback, and provision local agent, thread pin, and token-file settings independently of the web service’s environment.
 
-Run `~/.local/bin/porch-chat` on the App Server host. It has no companion service and connects to the loopback App Server itself, so it works when `puck-chat.service` is dead. The App Server and its backing runtime still provide conversation operations. If they are unreachable, show the failure and offer reconnect.
+Run `~/.local/bin/stoop-chat` on the App Server host. It has no companion service and connects to the loopback App Server itself, so it works when `puck-chat.service` is dead. The App Server and its backing runtime still provide conversation operations. If they are unreachable, show the failure and offer reconnect.
 
 ## App Server protocol
 

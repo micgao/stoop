@@ -1,5 +1,5 @@
 {
-  description = "porch-chat: Puck's household front door (standalone Rust TUI over the loopback App Server)";
+  description = "stoop-chat: Puck's household front door (standalone Rust TUI over the loopback App Server)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -7,54 +7,54 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      mkPorchChat = pkgs: pkgs.rustPlatform.buildRustPackage {
-        pname = "porch-chat";
+      mkStoopChat = pkgs: pkgs.rustPlatform.buildRustPackage {
+        pname = "stoop-chat";
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
         src = pkgs.lib.cleanSource ./.;
         cargoLock.lockFile = ./Cargo.lock;
         meta = {
           description = "Standalone household terminal client for Puck";
-          mainProgram = "porch-chat";
+          mainProgram = "stoop-chat";
         };
       };
     in
     {
       packages = forAll (pkgs: rec {
-        porch-chat = mkPorchChat pkgs;
+        stoop-chat = mkStoopChat pkgs;
         # Break-glass binary: static musl (x86_64-unknown-linux-musl on
         # x86_64), no dynamic dependencies. The musl toolchain is nixpkgs
         # pkgsStatic (substituted from the binary cache, not built).
-        porch-chat-static = mkPorchChat pkgs.pkgsStatic;
+        stoop-chat-static = mkStoopChat pkgs.pkgsStatic;
         # No launcher: the binary reads its own profile from
-        # ~/.config/porch (see README), so the raw package is what runs.
-        default = porch-chat;
+        # ~/.config/stoop (see README), so the raw package is what runs.
+        default = stoop-chat;
       });
 
       # `nix run` builds and launches the TUI. It reads the selected
       # profile in ~/.config/porch, or ~/.config/puck-chat/env with no profile.
       apps = forAll (pkgs: rec {
-        porch-chat = {
+        stoop-chat = {
           type = "app";
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat}/bin/porch-chat";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.stoop-chat}/bin/stoop-chat";
         };
         # `nix run .#install` installs the static build to
-        # ${PORCH_CHAT_BIN_DIR:-~/.local/bin}/porch-chat, keeping the previous
-        # binary as porch-chat.bak. Installing the same build twice changes
+        # ${STOOP_CHAT_BIN_DIR:-~/.local/bin}/stoop-chat, keeping the previous
+        # binary as stoop-chat.bak. Installing the same build twice changes
         # nothing (the .bak is not overwritten with an identical copy).
-        # `nix run .#install -- --rollback` swaps porch-chat <-> porch-chat.bak,
+        # `nix run .#install -- --rollback` swaps stoop-chat <-> stoop-chat.bak,
         # so running it again undoes the rollback.
         install = let
-          static = "${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat-static}/bin/porch-chat";
+          static = "${self.packages.${pkgs.stdenv.hostPlatform.system}.stoop-chat-static}/bin/stoop-chat";
           cu = "${pkgs.coreutils}/bin";
           cmp = "${pkgs.diffutils}/bin/cmp";
         in {
           type = "app";
-          program = toString (pkgs.writeShellScript "porch-chat-install" ''
+          program = toString (pkgs.writeShellScript "stoop-chat-install" ''
             set -euo pipefail
 
-            dir="''${PORCH_CHAT_BIN_DIR:-$HOME/.local/bin}"
-            dest="$dir/porch-chat"
-            bak="$dir/porch-chat.bak"
+            dir="''${STOOP_CHAT_BIN_DIR:-$HOME/.local/bin}"
+            dest="$dir/stoop-chat"
+            bak="$dir/stoop-chat.bak"
             mode=install
 
             while [ $# -gt 0 ]; do
@@ -62,8 +62,8 @@
                 --rollback) mode=rollback; shift ;;
                 -h|--help)
                   echo 'usage: nix run .#install [-- --rollback]'
-                  echo '  installs the static porch-chat to ''${PORCH_CHAT_BIN_DIR:-~/.local/bin}, keeping the'
-                  echo '  previous build as porch-chat.bak; --rollback swaps the two.'
+                  echo '  installs the static stoop-chat to ''${STOOP_CHAT_BIN_DIR:-~/.local/bin}, keeping the'
+                  echo '  previous build as stoop-chat.bak; --rollback swaps the two.'
                   exit 0 ;;
                 *) echo "install: unknown argument: $1" >&2; exit 2 ;;
               esac
@@ -77,7 +77,7 @@
                 exit 1
               fi
               # Swap, so a rollback can itself be undone with another --rollback.
-              tmp="$dir/.porch-chat.swap.$$"
+              tmp="$dir/.stoop-chat.swap.$$"
               ${cu}/cp -p "$bak" "$tmp"
               if [ -f "$dest" ]; then ${cu}/cp -p "$dest" "$bak"; fi
               ${cu}/mv -f "$tmp" "$dest"
@@ -96,7 +96,7 @@
               ${cu}/cp -p "$dest" "$bak"
               echo "previous build kept as $bak"
             fi
-            tmp="$dir/.porch-chat.new.$$"
+            tmp="$dir/.stoop-chat.new.$$"
             ${cu}/cp ${static} "$tmp"
             ${cu}/chmod 0755 "$tmp"
             ${cu}/mv -f "$tmp" "$dest"   # atomic replace on the same filesystem
@@ -107,7 +107,7 @@
             esac
           '');
         };
-        default = porch-chat;
+        default = stoop-chat;
       });
 
       devShells = forAll (pkgs: {

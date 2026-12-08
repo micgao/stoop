@@ -4,7 +4,7 @@
 //!
 //! Household policy (DESIGN.md, Automatic tool approval): sessions start
 //! `unrestricted` and delivered approvals are allowed automatically.
-//! `PORCH_CHAT_PERMISSION_MODE` opts in to something stricter; then delivered
+//! `STOOP_CHAT_PERMISSION_MODE` opts in to something stricter; then delivered
 //! approvals are denied. Tools that need runtime user input are always denied
 //! (there is no interactive `canUseTool` callback here).
 //! A frame that names neither a `runtime` nor top-level agent+conversation is
@@ -39,14 +39,14 @@ fn scope(m: &Value) -> Option<(String, String)> {
     Some((a.to_string(), c.to_string()))
 }
 
-/// The session mode for a `PORCH_CHAT_PERMISSION_MODE` value. Unset is the
+/// The session mode for a `STOOP_CHAT_PERMISSION_MODE` value. Unset is the
 /// household default; a value we do not recognize was meant to restrict, so it
 /// is an error rather than silently unrestricted.
 pub fn session_mode(configured: Option<&str>) -> Result<&'static str, String> {
     match configured {
         None => Ok("unrestricted"),
         Some(m) => normalize_mode(Some(m)).ok_or_else(|| {
-            "PORCH_CHAT_PERMISSION_MODE must be unrestricted, acceptEdits, standard or strict".to_string()
+            "STOOP_CHAT_PERMISSION_MODE must be unrestricted, acceptEdits, standard or strict".to_string()
         }),
     }
 }
@@ -58,7 +58,7 @@ pub fn decide(mode: Option<&str>, tool_name: &str) -> Value {
     } else if RUNTIME_USER_INPUT_TOOLS.contains(&tool_name) {
         json!({"behavior": "deny", "message": "No canUseTool callback registered"})
     } else {
-        json!({"behavior": "deny", "message": "porch-chat: tool approval requires permission mode unrestricted"})
+        json!({"behavior": "deny", "message": "stoop-chat: tool approval requires permission mode unrestricted"})
     }
 }
 

@@ -1,4 +1,4 @@
-//! porch-chat: Puck's household front door, a standalone terminal client for
+//! stoop-chat: Puck's household front door, a standalone terminal client for
 //! the loopback App Server. See DESIGN.md.
 
 mod app;
@@ -27,12 +27,12 @@ use serde_json::{json, Value};
 /// exactly what was pushed.
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 
-/// Auto-approval unless `PORCH_CHAT_PERMISSION_MODE` opts in to a stricter mode.
+/// Auto-approval unless `STOOP_CHAT_PERMISSION_MODE` opts in to a stricter mode.
 fn session_mode(cfg: &config::Config) -> String {
     match approval::session_mode(cfg.permission_mode.as_deref()) {
         Ok(m) => m.to_string(),
         Err(e) => {
-            eprintln!("porch-chat: {e}");
+            eprintln!("stoop-chat: {e}");
             std::process::exit(2);
         }
     }
@@ -56,7 +56,7 @@ fn main() {
     let cfg = match config::Config::load(&cli.overrides) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("porch-chat: {e}");
+            eprintln!("stoop-chat: {e}");
             std::process::exit(2);
         }
     };
@@ -100,7 +100,7 @@ fn main() {
     }));
 
     if let Err(e) = enable_raw_mode().and_then(|_| execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)) {
-        eprintln!("porch-chat: terminal setup failed: {e}");
+        eprintln!("stoop-chat: terminal setup failed: {e}");
         std::process::exit(1);
     }
     // Shift-Enter is only distinguishable from Enter under the kitty keyboard
@@ -116,7 +116,7 @@ fn main() {
         Ok(t) => t,
         Err(e) => {
             restore_terminal();
-            eprintln!("porch-chat: {e}");
+            eprintln!("stoop-chat: {e}");
             std::process::exit(1);
         }
     };
@@ -167,20 +167,20 @@ fn main() {
         std::thread::sleep(Duration::from_millis(20));
     }
     if let Err(e) = result {
-        eprintln!("porch-chat: {e}");
+        eprintln!("stoop-chat: {e}");
         std::process::exit(1);
     }
 }
 
-/// Print the profiles in ~/.config/porch: name, agent id, and which one is
+/// Print the profiles in ~/.config/stoop: name, agent id, and which one is
 /// the configured default. Never prints token paths' contents or tokens.
 fn list_profiles() -> i32 {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("."));
     let profiles = config::list_profiles(&home);
     if profiles.is_empty() {
-        println!("no profiles in {}", config::porch_dir(&home).display());
+        println!("no profiles in {}", config::stoop_dir(&home).display());
         println!("create one as <name>.env there (same format as ~/.config/puck-chat/env),");
-        println!("and optionally set DEFAULT_PROFILE=<name> in {}/config", config::porch_dir(&home).display());
+        println!("and optionally set DEFAULT_PROFILE=<name> in {}/config", config::stoop_dir(&home).display());
         return 0;
     }
     let default = config::default_profile(&home);
@@ -385,7 +385,7 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
         // Enter. The app records the intent, creates via the wire, registers in
         // local state, opens, and only then sends the draft.
         let msg = message.unwrap_or_else(|| {
-            "porch-chat spike (safe to ignore)\nThis is an automated check from the new porch-chat terminal client, in a throwaway thread. \
+            "stoop-chat spike (safe to ignore)\nThis is an automated check from the new stoop-chat terminal client, in a throwaway thread. \
              Please reply with one short sentence, and nothing else."
                 .to_string()
         });
@@ -504,7 +504,7 @@ fn spike_turn(cfg: &config::Config, message: Option<String>) -> i32 {
         log.push(format!("{} rows after load-older rebase: {}", stamp(&t0), app.rows().len()));
 
         // 4c. Rename (conversation_update summary).
-        let _ = cmd_tx.send(Cmd::Rename { conversation_id: id.clone(), summary: "porch-chat spike (renamed)".into() });
+        let _ = cmd_tx.send(Cmd::Rename { conversation_id: id.clone(), summary: "stoop-chat spike (renamed)".into() });
         pump!(30, |e| {
             match e {
                 Event::Renamed(r) => {

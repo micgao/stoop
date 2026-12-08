@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn state_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-test-{}", std::process::id()));
         let p = dir.join("state.json");
         LocalState::default().remember_open(&p, "local-conv-1").unwrap();
         assert_eq!(LocalState::load(&p).last_conversation_id.as_deref(), Some("local-conv-1"));
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn two_instances_do_not_lose_each_others_threads() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-merge-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-merge-{}", std::process::id()));
         let p = dir.join("state.json");
         let mut a = LocalState::load(&p);
         let mut b = LocalState::load(&p);
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn corrupt_state_is_set_aside_not_overwritten() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-corrupt-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-corrupt-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("state.json");
         fs::write(&p, "{\"created_conversation_ids\":[\"conv-a\"").unwrap();
@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn stale_registry_save_cannot_move_the_resume_target() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-target-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-target-{}", std::process::id()));
         let path = dir.join("state.json");
         let mut active = LocalState::default();
         active.remember_open(&path, "conv-a").unwrap();
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn intents_are_scoped_to_their_owner() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-pc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-pc-{}", std::process::id()));
         let p = dir.join("state.json");
         let (a, b) = (PendingCreate::new("same".into()), PendingCreate::new("same".into()));
         LocalState::add_intent(&p, &a).unwrap();
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn unreadable_state_is_an_error_not_an_overwrite() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-unread-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-unread-{}", std::process::id()));
         let p = dir.join("state.json");
         fs::create_dir_all(&p).unwrap(); // reading a directory fails
         assert!(LocalState::default().remember_open(&p, "pin").is_err());

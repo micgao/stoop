@@ -1,8 +1,8 @@
 //! Launch configuration: env file, loopback destination pin, bearer-token file.
 //!
-//! Settings come from an env file: a profile in `~/.config/porch/`
-//! (`<name>.env`, selected by `--profile`, `PORCH_PROFILE`, or
-//! `DEFAULT_PROFILE` in `~/.config/porch/config`), or the legacy
+//! Settings come from an env file: a profile in `~/.config/stoop/`
+//! (`<name>.env`, selected by `--profile`, `STOOP_PROFILE`, or
+//! `DEFAULT_PROFILE` in `~/.config/stoop/config`), or the legacy
 //! `~/.config/puck-chat/env` when no profile is selected. Values already
 //! in the process environment win, so a caller can override any of them
 //! for one run; `--token-file`, `--env-file` and `--agent-id` beat both.
@@ -19,8 +19,8 @@ const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The selected profile (`--profile`, `PORCH_PROFILE`, or
-    /// `DEFAULT_PROFILE` in `~/.config/porch/config`), if any.
+    /// The selected profile (`--profile`, `STOOP_PROFILE`, or
+    /// `DEFAULT_PROFILE` in `~/.config/stoop/config`), if any.
     pub profile: Option<String>,
     /// Normalized `ws://127.0.0.1:4610/ws` (SDK `normalizeBaseUrl`).
     pub ws_url: String,
@@ -29,7 +29,7 @@ pub struct Config {
     pub porch_conversation_id: Option<String>,
     pub registry_file: PathBuf,
     pub state_file: PathBuf,
-    /// `PORCH_CHAT_PERMISSION_MODE`, unvalidated (see approval::normalize_mode).
+    /// `STOOP_CHAT_PERMISSION_MODE`, unvalidated (see approval::normalize_mode).
     pub permission_mode: Option<String>,
 }
 
@@ -99,10 +99,10 @@ pub fn pin_loopback_url(raw: &str) -> Result<String, String> {
 const KEYS_HELP: &str = "Keys: Tab threads/composer · Enter send/open · Shift-Enter (or Ctrl-J) newline · \
 PgUp/PgDn scroll · Ctrl-R reconnect · Ctrl-C quit";
 
-/// The porch-chat command line. With no mode flag it opens the terminal UI.
+/// The stoop-chat command line. With no mode flag it opens the terminal UI.
 #[derive(Debug, Parser)]
 #[command(
-    name = "porch-chat",
+    name = "stoop-chat",
     about = "Puck's household terminal client for the loopback App Server.",
     after_help = KEYS_HELP,
     args_override_self = true
@@ -114,7 +114,7 @@ pub struct Cli {
     /// List the bound agent's threads, then exit.
     #[arg(long)]
     pub list: bool,
-    /// List the profiles in ~/.config/porch (name and agent id), then exit.
+    /// List the profiles in ~/.config/stoop (name and agent id), then exit.
     #[arg(long)]
     pub list_profiles: bool,
     /// Cross-instance lease check for one conversation: exit 0 if free, 3 if held.
@@ -136,15 +136,15 @@ pub struct Overrides {
     /// Bearer-token file; beats PUCK_TOKEN_FILE.
     #[arg(long, value_name = "PATH", value_parser = parse_token_file)]
     pub token_file: Option<PathBuf>,
-    /// Env file to read; beats PORCH_CHAT_ENV_FILE, the selected
+    /// Env file to read; beats STOOP_CHAT_ENV_FILE, the selected
     /// profile's file, and the legacy ~/.config/puck-chat/env.
     #[arg(long, value_name = "PATH")]
     pub env_file: Option<String>,
     /// Agent to bind; beats PUCK_CHAT_AGENT_ID, so one env file can serve several residents.
     #[arg(long, value_name = "ID")]
     pub agent_id: Option<String>,
-    /// Profile to load from ~/.config/porch/<name>.env; beats PORCH_PROFILE
-    /// and DEFAULT_PROFILE in ~/.config/porch/config. `none` selects no
+    /// Profile to load from ~/.config/stoop/<name>.env; beats STOOP_PROFILE
+    /// and DEFAULT_PROFILE in ~/.config/stoop/config. `none` selects no
     /// profile (the legacy env file), overriding the default.
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
@@ -171,21 +171,21 @@ pub fn is_profile_name(s: &str) -> bool {
     is_id(s) && s != "." && s != ".." && !s.starts_with('.')
 }
 
-/// The profiles directory: `~/.config/porch`.
-pub fn porch_dir(home: &Path) -> PathBuf {
-    home.join(".config/porch")
+/// The profiles directory: `~/.config/stoop`.
+pub fn stoop_dir(home: &Path) -> PathBuf {
+    home.join(".config/stoop")
 }
 
-/// A profile's env file: `~/.config/porch/<name>.env`, in the same
+/// A profile's env file: `~/.config/stoop/<name>.env`, in the same
 /// KEY=VALUE format as the legacy env file.
 pub fn profile_env_path(home: &Path, profile: &str) -> PathBuf {
-    porch_dir(home).join(format!("{profile}.env"))
+    stoop_dir(home).join(format!("{profile}.env"))
 }
 
-/// `DEFAULT_PROFILE` from `~/.config/porch/config` (env-file format), if
+/// `DEFAULT_PROFILE` from `~/.config/stoop/config` (env-file format), if
 /// that file exists and names a valid profile.
 pub fn default_profile(home: &Path) -> Option<String> {
-    let text = fs::read_to_string(porch_dir(home).join("config")).ok()?;
+    let text = fs::read_to_string(stoop_dir(home).join("config")).ok()?;
     parse_env_file(&text).get("DEFAULT_PROFILE").cloned().filter(|s| is_profile_name(s))
 }
 
@@ -198,7 +198,7 @@ enum ProfileSource {
     Default,
 }
 
-/// Profile selection: `--profile`, then `PORCH_PROFILE`, then the
+/// Profile selection: `--profile`, then `STOOP_PROFILE`, then the
 /// configured default. The value `none` (flag or env) selects no
 /// profile and stops the fall-through to the default. An invalid name
 /// from any source — including an invalid `DEFAULT_PROFILE` — is an
@@ -217,20 +217,20 @@ fn resolve_profile(cli: Option<String>, env_value: Option<String>, home: &Path) 
     }
     // Strict, unlike the listing helper: a present-but-invalid
     // DEFAULT_PROFILE is a config error worth naming.
-    let text = fs::read_to_string(porch_dir(home).join("config")).unwrap_or_default();
+    let text = fs::read_to_string(stoop_dir(home).join("config")).unwrap_or_default();
     match parse_env_file(&text).get("DEFAULT_PROFILE").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         None => Ok((None, None)),
         Some(n) if n == "none" => Ok((None, None)),
         Some(n) if is_profile_name(&n) => Ok((Some(n), Some(ProfileSource::Default))),
-        Some(n) => Err(format!("invalid DEFAULT_PROFILE in {}: {n:?}", porch_dir(home).join("config").display())),
+        Some(n) => Err(format!("invalid DEFAULT_PROFILE in {}: {n:?}", stoop_dir(home).join("config").display())),
     }
 }
 
 /// A profile counts only when its file is the one actually read: an
-/// explicit env file (`--env-file` / `PORCH_CHAT_ENV_FILE`) replaces a
+/// explicit env file (`--env-file` / `STOOP_CHAT_ENV_FILE`) replaces a
 /// defaulted profile entirely — its state, registry and lease paths
 /// must not follow a profile whose settings were never loaded. An
-/// explicitly chosen profile (flag or `PORCH_PROFILE`) is kept: the
+/// explicitly chosen profile (flag or `STOOP_PROFILE`) is kept: the
 /// caller asked for that resident's state with a custom env file.
 fn effective_profile(profile: Option<String>, source: Option<ProfileSource>, explicit_env_file: bool) -> Option<String> {
     if explicit_env_file && source == Some(ProfileSource::Default) {
@@ -244,7 +244,7 @@ fn effective_profile(profile: Option<String>, source: Option<ProfileSource>, exp
 /// sorted by name.
 pub fn list_profiles(home: &Path) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(porch_dir(home)) {
+    if let Ok(entries) = fs::read_dir(stoop_dir(home)) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Some(stem) = name.strip_suffix(".env").filter(|s| is_profile_name(s)) {
@@ -259,7 +259,7 @@ pub fn list_profiles(home: &Path) -> Vec<(String, Option<String>)> {
     out
 }
 
-/// Env file path: `--env-file`, then `PORCH_CHAT_ENV_FILE`, then the
+/// Env file path: `--env-file`, then `STOOP_CHAT_ENV_FILE`, then the
 /// selected profile's file, then the legacy default.
 fn resolve_env_path(cli: Option<String>, env_value: Option<String>, home: &Path, profile: Option<&str>) -> PathBuf {
     non_empty(cli)
@@ -296,11 +296,11 @@ impl Config {
     /// CLI overrides beat the process env, which beats the env file.
     pub fn load(ov: &Overrides) -> Result<Config, String> {
         let home = home();
-        let env_file_var = std::env::var_os("PORCH_CHAT_ENV_FILE").map(|v| v.to_string_lossy().into_owned());
+        let env_file_var = std::env::var_os("STOOP_CHAT_ENV_FILE").map(|v| v.to_string_lossy().into_owned());
         let explicit_env_file = non_empty(ov.env_file.clone()).is_some() || non_empty(env_file_var.clone()).is_some();
         let (profile, source) = resolve_profile(
             ov.profile.clone(),
-            std::env::var_os("PORCH_PROFILE").map(|v| v.to_string_lossy().into_owned()),
+            std::env::var_os("STOOP_PROFILE").map(|v| v.to_string_lossy().into_owned()),
             &home,
         )?;
         let profile = effective_profile(profile, source, explicit_env_file);
@@ -314,7 +314,7 @@ impl Config {
             return Err(format!(
                 "profile file {} not found (profiles in {}: {})",
                 env_path.display(),
-                porch_dir(&home).display(),
+                stoop_dir(&home).display(),
                 if have.is_empty() { "none".into() } else { have.join(", ") }
             ));
         }
@@ -336,10 +336,10 @@ impl Config {
         // With a profile, state and registry are per-profile unless the
         // profile file (or process env) says otherwise, so two residents
         // never share a resume target. Without one, the legacy paths stand.
-        let registry_file = get("PORCH_CHAT_REGISTRY").map(PathBuf::from).unwrap_or_else(|| match &profile {
-            Some(p) => home.join(format!(".config/porch-chat/{p}/registry.json")),
+        let registry_file = get("STOOP_CHAT_REGISTRY").map(PathBuf::from).unwrap_or_else(|| match &profile {
+            Some(p) => home.join(format!(".config/stoop-chat/{p}/registry.json")),
             None => {
-                let own = home.join(".config/porch-chat/registry.json");
+                let own = home.join(".config/stoop-chat/registry.json");
                 if own.exists() {
                     own
                 } else {
@@ -348,11 +348,11 @@ impl Config {
                 }
             }
         });
-        let state_file = get("PORCH_CHAT_STATE").map(PathBuf::from).unwrap_or_else(|| match &profile {
-            Some(p) => home.join(format!(".local/state/porch-chat/{p}/state.json")),
-            None => home.join(".local/state/porch-chat/state.json"),
+        let state_file = get("STOOP_CHAT_STATE").map(PathBuf::from).unwrap_or_else(|| match &profile {
+            Some(p) => home.join(format!(".local/state/stoop-chat/{p}/state.json")),
+            None => home.join(".local/state/stoop-chat/state.json"),
         });
-        Ok(Config { profile, ws_url, token_file, agent_id, porch_conversation_id, registry_file, state_file, permission_mode: get("PORCH_CHAT_PERMISSION_MODE") })
+        Ok(Config { profile, ws_url, token_file, agent_id, porch_conversation_id, registry_file, state_file, permission_mode: get("STOOP_CHAT_PERMISSION_MODE") })
     }
 }
 
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn token_errors_name_the_path_not_the_token() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-tok-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-tok-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("missing");
         let e = read_token(&missing).unwrap_err();
@@ -419,7 +419,7 @@ mod tests {
     }
 
     fn cli(v: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once("porch-chat").chain(v.iter().copied()))
+        Cli::try_parse_from(std::iter::once("stoop-chat").chain(v.iter().copied()))
     }
 
     #[test]
@@ -486,7 +486,7 @@ mod tests {
         // A profile beats only the legacy default, never an explicit path.
         assert_eq!(
             resolve_env_path(None, None, home, Some("slork")),
-            PathBuf::from("/h/.config/porch/slork.env")
+            PathBuf::from("/h/.config/stoop/slork.env")
         );
         assert_eq!(resolve_env_path(None, env.clone(), home, Some("slork")), PathBuf::from("/proc/env"));
     }
@@ -524,9 +524,9 @@ mod tests {
 
     #[test]
     fn profiles_on_disk() {
-        let dir = std::env::temp_dir().join(format!("porch-chat-profiles-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-profiles-{}", std::process::id()));
         let home = dir.join("home");
-        let pdir = porch_dir(&home);
+        let pdir = stoop_dir(&home);
         fs::create_dir_all(&pdir).unwrap();
         fs::write(pdir.join("puck.env"), "PUCK_CHAT_AGENT_ID=agent-p\n").unwrap();
         fs::write(pdir.join("slork.env"), "# no agent yet\n").unwrap();

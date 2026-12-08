@@ -453,7 +453,7 @@ impl Worker {
             let mut start = json!({
                 "agent_id": agent_id,
                 "conversation_id": conversation_id,
-                "client_info": {"name": "porch-chat", "title": "Porch Chat"},
+                "client_info": {"name": "stoop-chat", "title": "Stoop Chat"},
                 "recover_approvals": false,
                 "force_device_status": true,
             });
@@ -914,7 +914,7 @@ impl Worker {
         let disk = LocalState::load(&self.cfg.state_file);
         for other in disk.pending_creates.iter().filter(|p| p.id != intent.id && p.title == intent.title) {
             if matches!(crate::lease::acquire(&self.lock_dir, &other.lease_name()), Err(LeaseError::Held)) {
-                return Err("another porch-chat is creating a thread with the same title".into());
+                return Err("another stoop-chat is creating a thread with the same title".into());
             }
         }
         let mut members = self.registry.members();
@@ -1850,7 +1850,7 @@ mod fake_server {
 
 /// Live checks against the real App Server, each in its own throwaway thread
 /// which is archived afterwards. Run explicitly:
-/// `PORCH_CHAT_STATE=/tmp/x/state.json cargo test live_ -- --ignored --nocapture --test-threads=1`
+/// `STOOP_CHAT_STATE=/tmp/x/state.json cargo test live_ -- --ignored --nocapture --test-threads=1`
 #[cfg(test)]
 mod live {
     use super::*;
@@ -1867,7 +1867,7 @@ mod live {
     impl Rig {
         fn new(title: &str) -> Rig {
             let cfg = Config::load(&config::Overrides::default()).unwrap();
-            assert!(std::env::var_os("PORCH_CHAT_STATE").is_some(), "set PORCH_CHAT_STATE to a scratch file");
+            assert!(std::env::var_os("STOOP_CHAT_STATE").is_some(), "set STOOP_CHAT_STATE to a scratch file");
             let (tx, crx) = mpsc::channel();
             let (etx, rx) = mpsc::channel();
             let mut w = Worker::new(cfg, Registry::default(), Some("unrestricted".into()), crx, etx);
@@ -1920,12 +1920,12 @@ mod live {
         }
     }
 
-    const LONG: &str = "porch-chat audit check, throwaway thread. Without using any tools, write the numbers from 1 to 400 in order, separated by spaces, then the word DONE-AUDIT. Nothing else.";
+    const LONG: &str = "stoop-chat audit check, throwaway thread. Without using any tools, write the numbers from 1 to 400 in order, separated by spaces, then the word DONE-AUDIT. Nothing else.";
 
     #[test]
     #[ignore = "live App Server"]
     fn live_reconnect_mid_stream_keeps_the_turn() {
-        let mut r = Rig::new("porch-chat audit: reconnect");
+        let mut r = Rig::new("stoop-chat audit: reconnect");
         r.open(1);
         r.send(1, LONG);
         let mut n = 0;
@@ -1959,7 +1959,7 @@ mod live {
     #[ignore = "live App Server"]
     fn live_app_reconnects_twice_mid_stream() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let r = Rig::new("porch-chat integration: app reconnect");
+        let r = Rig::new("stoop-chat integration: app reconnect");
         let reg = Registry { pin: Some(r.id.clone()), threads: vec![] };
         let mut app = crate::app::App::new(r.tx.clone(), reg, LocalState::default(), None);
         fn drive(r: &Rig, app: &mut crate::app::App, secs: u64, stop: &mut dyn FnMut(&Event) -> bool) -> bool {
@@ -1998,7 +1998,7 @@ mod live {
         let all = format!("{:?}", app.rows());
         assert!(all.contains("399 400"), "reply lost");
         println!("-- complete, rows={}", app.rows().len());
-        app.submit("porch-chat integration check: reply with one word, no tools.");
+        app.submit("stoop-chat integration check: reply with one word, no tools.");
         let mut ok = false;
         assert!(drive(&r, &mut app, 120, &mut |e| { if let Event::TurnDone { success, .. } = e { ok = *success; true } else { false } }));
         assert!(ok);
@@ -2007,7 +2007,7 @@ mod live {
     #[test]
     #[ignore = "live App Server"]
     fn live_interrupt_stops_the_turn_and_the_next_send_works() {
-        let mut r = Rig::new("porch-chat audit: interrupt");
+        let mut r = Rig::new("stoop-chat audit: interrupt");
         r.open(1);
         r.send(1, LONG);
         let mut n = 0;
@@ -2019,7 +2019,7 @@ mod live {
         println!("-- done {done:?}");
         assert_eq!(done.map(|d| d.0), Some(false));
         assert!(r.until(20, |e| matches!(e, Event::LoopStatus { status, .. } if status == "WAITING_ON_INPUT")) || true);
-        r.send(1, "porch-chat audit check: reply with one word, no tools.");
+        r.send(1, "stoop-chat audit check: reply with one word, no tools.");
         let mut ok = false;
         assert!(r.until(120, |e| { if let Event::TurnDone { success, .. } = e { ok = *success; true } else { false } }));
         assert!(ok, "send after interrupt failed");

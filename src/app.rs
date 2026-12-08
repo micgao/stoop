@@ -1638,7 +1638,7 @@ mod tests {
     }
 
     fn harness(tag: &str) -> (App, std::sync::mpsc::Receiver<Cmd>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("porch-chat-app-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stoop-chat-app-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("state.json");
         let (tx, rx) = std::sync::mpsc::channel();
