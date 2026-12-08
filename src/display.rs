@@ -6,6 +6,18 @@
 
 use crate::transcript::{Kind, Row, ToolStatus};
 
+/// Whether the thread-catalog sidebar is shown. Session-only: both
+/// front-ends start expanded and never persist this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarVisibility(bool);
+
+impl SidebarVisibility {
+    pub fn new() -> Self { Self(true) }
+    pub fn visible(self) -> bool { self.0 }
+    pub fn toggle(&mut self) { self.0 = !self.0; }
+}
+impl Default for SidebarVisibility { fn default() -> Self { Self::new() } }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
     User,
@@ -170,5 +182,26 @@ mod tests {
         let d = display_row(&row);
         assert_eq!(d.heading.as_deref(), Some("Read · failed"));
         assert!(d.is_error);
+    }
+
+    #[test]
+    fn sidebar_visibility_default_is_visible() {
+        assert!(SidebarVisibility::new().visible());
+        assert!(SidebarVisibility::default().visible());
+    }
+
+    #[test]
+    fn sidebar_visibility_toggle_hides() {
+        let mut v = SidebarVisibility::new();
+        v.toggle();
+        assert!(!v.visible());
+    }
+
+    #[test]
+    fn sidebar_visibility_second_toggle_restores() {
+        let mut v = SidebarVisibility::new();
+        v.toggle();
+        v.toggle();
+        assert!(v.visible());
     }
 }

@@ -109,6 +109,7 @@ pub struct App {
     threads: Vec<Thread>,
     list: ListState,
     focus: Focus,
+    sidebar_visible: crate::display::SidebarVisibility,
     current: Option<String>,
     gen: u64,
     initial_open_done: bool,
@@ -188,6 +189,7 @@ impl App {
             threads: Vec::new(),
             list: ListState::default(),
             focus: Focus::Composer,
+            sidebar_visible: crate::display::SidebarVisibility::new(),
             current: None,
             gen: 0,
             initial_open_done,
@@ -1022,10 +1024,21 @@ impl App {
         }
     }
 
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_visible.toggle();
+        if !self.sidebar_visible.visible() && self.focus == Focus::Sidebar {
+            self.focus = Focus::Composer;
+        }
+    }
+
     pub fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if !(ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q'))) {
             self.quit_armed = false;
+        }
+        if ctrl && k.code == KeyCode::Char('b') {
+            self.toggle_sidebar();
+            return;
         }
         if self.prompt.is_some() && !(ctrl && matches!(k.code, KeyCode::Char('c'))) {
             self.on_prompt_key(k);
@@ -1063,7 +1076,13 @@ impl App {
                 let _ = self.tx.send(Cmd::Interrupt { gen: self.gen });
             }
             (KeyCode::Tab, _) | (KeyCode::BackTab, _) => {
-                self.focus = if self.focus == Focus::Sidebar { Focus::Composer } else { Focus::Sidebar };
+                self.focus = if self.focus == Focus::Sidebar {
+                    Focus::Composer
+                } else if self.sidebar_visible.visible() {
+                    Focus::Sidebar
+                } else {
+                    Focus::Composer
+                };
             }
             (KeyCode::PageUp, _) => self.scroll_back += 10,
             (KeyCode::PageDown, _) => self.scroll_back = self.scroll_back.saturating_sub(10),
@@ -1117,7 +1136,7 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(status_lines.len() as u16)])
             .split(area);
-        let side_w = if area.width < 70 { 0 } else { 30 };
+        let side_w = if area.width < 70 || !self.sidebar_visible.visible() { 0 } else { 30 };
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(side_w), Constraint::Min(20)])
@@ -1268,7 +1287,7 @@ impl App {
         } else if self.new_thread_mode || self.current.is_none() {
             " new thread · Enter creates it and sends · Shift-Enter newline · Tab threads "
         } else if self.can_send {
-            " message · Enter send · Shift-Enter newline · Tab threads · Ctrl-O older · Ctrl-N new "
+            " message · Enter send · Shift-Enter newline · Tab threads · Ctrl-O older · Ctrl-N new · Ctrl-B sidebar "
         } else {
             " offline · Ctrl-R reconnect "
         };
@@ -1920,6 +1939,52 @@ mod tests {
         let pos = term.get_cursor_position().unwrap();
         let row: String = (0..40).map(|x| buf[(x, pos.y)].symbol().to_string()).collect();
         assert!(row.trim_end().ends_with("TAIL"), "{row:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_b_toggles_sidebar_visibility() {
+        let (mut app, _rx, dir) = harness("ctrl-b-toggle");
+        assert!(app.sidebar_visible.visible());
+        app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(!app.sidebar_visible.visible());
+        app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(app.sidebar_visible.visible());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collapsing_sidebar_moves_focus_to_composer_and_tab_stays() {
+        let (mut app, _rx, dir) = harness("ctrl-b-focus");
+        app.focus = Focus::Sidebar;
+        app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(!app.sidebar_visible.visible());
+        assert!(app.focus == Focus::Composer);
+        app.on_key(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.focus == Focus::Composer, "Tab must not move focus to a hidden sidebar");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sidebar_thread_title_rendered_when_expanded_absent_when_collapsed() {
+        use ratatui::backend::TestBackend;
+        let (mut app, _rx, dir) = harness("ctrl-b-render");
+        app.threads = vec![Thread {
+            id: "local-conv-999".into(), title: "SidebarTitleXYZ".into(), pinned: false, last_message_at: None,
+        }];
+        app.list.select(Some(0));
+        let mut term = ratatui::Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let screen = |term: &ratatui::Terminal<TestBackend>| term.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect::<String>();
+        assert!(screen(&term).contains("SidebarTitleXYZ"), "expanded sidebar shows the thread title");
+        app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(!screen(&term).contains("SidebarTitleXYZ"), "collapsed sidebar hides the thread title");
+        assert_eq!(app.list.selected(), Some(0), "selection survives collapse");
+        app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(screen(&term).contains("SidebarTitleXYZ"), "expanded again shows the thread title");
+        assert_eq!(app.list.selected(), Some(0), "selection survives expand");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -25,7 +25,7 @@ use crate::text_input::TextInput;
 use crate::transcript::{Accumulator, SdkMsg};
 use crate::worker::{Cmd, Event, Thread, Usage};
 
-actions!(stoop_gpui, [Submit, Reconnect, NewThread, LoadOlder, StopTurn, QuitApp, PageUp, PageDown]);
+actions!(stoop_gpui, [Submit, Reconnect, NewThread, LoadOlder, StopTurn, QuitApp, PageUp, PageDown, ToggleSidebar]);
 
 pub const KEY_CONTEXT: &str = "StoopGpui";
 
@@ -34,6 +34,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Submit, ctx),
         KeyBinding::new("ctrl-r", Reconnect, ctx),
+        KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
         KeyBinding::new("ctrl-n", NewThread, ctx),
         KeyBinding::new("ctrl-o", LoadOlder, ctx),
         KeyBinding::new("ctrl-q", QuitApp, ctx),
@@ -114,6 +115,7 @@ pub struct StoopView {
     initial_open_done: bool,
     new_thread_mode: bool,
 
+    sidebar_visible: crate::display::SidebarVisibility,
     creating: bool,
     resolving: bool,
     create_intent: Option<PendingCreate>,
@@ -186,6 +188,7 @@ impl StoopView {
             loading_history: false,
             initial_open_done: false,
             new_thread_mode: false,
+            sidebar_visible: crate::display::SidebarVisibility::new(),
             creating: false,
             resolving: false,
             create_intent: None,
@@ -761,10 +764,30 @@ impl Render for StoopView {
             .border_color(rgb(RULE))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
-                    .child("THREADS"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("THREADS"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("btn-collapse-sidebar")
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .cursor(CursorStyle::PointingHand)
+                            .px_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_visible.toggle();
+                                cx.notify();
+                            }))
+                            .child("«"),
+                    ),
             );
         if self.threads.is_empty() {
             sidebar = sidebar.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("loading…"));
@@ -823,6 +846,10 @@ impl Render for StoopView {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_visible.toggle();
+                cx.notify();
+            }))
             .on_action(cx.listener(Self::reconnect))
             .on_action(cx.listener(Self::new_thread_action))
             .on_action(cx.listener(Self::load_older_action))
@@ -840,7 +867,7 @@ impl Render for StoopView {
             .text_color(rgb(FG))
             .font_family(SANS)
             .text_size(px(14.))
-            .child(sidebar)
+            .children(self.sidebar_visible.visible().then_some(sidebar))
             .child(
                 div()
                     .flex_1()
@@ -849,12 +876,28 @@ impl Render for StoopView {
                     .flex_col()
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
                             .px_3()
                             .py_2()
                             .border_b_1()
                             .border_color(rgb(RULE))
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
+                            .children((!self.sidebar_visible.visible()).then(|| {
+                                div()
+                                    .id("btn-expand-sidebar")
+                                    .text_size(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px_1()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar_visible.toggle();
+                                        cx.notify();
+                                    }))
+                                    .child("»")
+                            }))
                             .child(status),
                     )
                     .child(

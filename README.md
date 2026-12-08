@@ -43,7 +43,7 @@ launcher and no account hop: the binary runs as whoever invokes it and
 reads that user's own profiles and token files.
 
 Keys: `Enter` send · `Shift-Enter` newline (`Ctrl-J` where the terminal lacks the kitty keyboard protocol) · `Esc` stop the reply · `Tab` threads/composer ·
-`Ctrl-N` new thread (first message creates it) · `Ctrl-O` load older ·
+`Ctrl-N` new thread (first message creates it) · `Ctrl-O` load older · `Ctrl-B` sidebar ·
 sidebar `r` rename, `a` archive · `PgUp`/`PgDn` scroll · `Ctrl-R` reconnect ·
 `Ctrl-C` quit.
 
