@@ -1,9 +1,11 @@
 //! Launch configuration: env file, loopback destination pin, bearer-token file.
 //!
-//! The household env file (`~/.config/puck-chat/env`) is the one source of
-//! settings. Values already in the process environment win, so a caller can
-//! override any of them for one run; `--token-file`, `--env-file` and
-//! `--agent-id` beat both.
+//! Settings come from an env file: a profile in `~/.config/porch/`
+//! (`<name>.env`, selected by `--profile`, `PORCH_PROFILE`, or
+//! `DEFAULT_PROFILE` in `~/.config/porch/config`), or the legacy
+//! `~/.config/puck-chat/env` when no profile is selected. Values already
+//! in the process environment win, so a caller can override any of them
+//! for one run; `--token-file`, `--env-file` and `--agent-id` beat both.
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,6 +19,9 @@ const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// The selected profile (`--profile`, `PORCH_PROFILE`, or
+    /// `DEFAULT_PROFILE` in `~/.config/porch/config`), if any.
+    pub profile: Option<String>,
     /// Normalized `ws://127.0.0.1:4610/ws` (SDK `normalizeBaseUrl`).
     pub ws_url: String,
     pub token_file: PathBuf,
@@ -109,6 +114,9 @@ pub struct Cli {
     /// List the bound agent's threads, then exit.
     #[arg(long)]
     pub list: bool,
+    /// List the profiles in ~/.config/porch (name and agent id), then exit.
+    #[arg(long)]
+    pub list_profiles: bool,
     /// Cross-instance lease check for one conversation: exit 0 if free, 3 if held.
     #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
     pub lease_probe: Option<String>,
@@ -134,6 +142,10 @@ pub struct Overrides {
     /// Agent to bind; beats PUCK_CHAT_AGENT_ID, so one env file can serve several residents.
     #[arg(long, value_name = "ID")]
     pub agent_id: Option<String>,
+    /// Profile to load from ~/.config/porch/<name>.env; beats PORCH_PROFILE
+    /// and DEFAULT_PROFILE in ~/.config/porch/config.
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
 }
 
 /// `--token-file` must name a path: an empty value (or a flag swallowed via
@@ -151,11 +163,68 @@ fn non_empty(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// Env file path: `--env-file`, then `PORCH_CHAT_ENV_FILE`, then the default.
-fn resolve_env_path(cli: Option<String>, env_value: Option<String>, home: &Path) -> PathBuf {
+/// A profile name names a file, so it must be a single safe component:
+/// an id, but never `.` or `..`.
+pub fn is_profile_name(s: &str) -> bool {
+    is_id(s) && s != "." && s != ".." && !s.starts_with('.')
+}
+
+/// The profiles directory: `~/.config/porch`.
+pub fn porch_dir(home: &Path) -> PathBuf {
+    home.join(".config/porch")
+}
+
+/// A profile's env file: `~/.config/porch/<name>.env`, in the same
+/// KEY=VALUE format as the legacy env file.
+pub fn profile_env_path(home: &Path, profile: &str) -> PathBuf {
+    porch_dir(home).join(format!("{profile}.env"))
+}
+
+/// `DEFAULT_PROFILE` from `~/.config/porch/config` (env-file format), if
+/// that file exists and names a valid profile.
+pub fn default_profile(home: &Path) -> Option<String> {
+    let text = fs::read_to_string(porch_dir(home).join("config")).ok()?;
+    parse_env_file(&text).get("DEFAULT_PROFILE").cloned().filter(|s| is_profile_name(s))
+}
+
+/// Profile selection: `--profile`, then `PORCH_PROFILE`, then the
+/// configured default. An invalid name from any source is an error, not
+/// a silent fall-through.
+fn resolve_profile(cli: Option<String>, env_value: Option<String>, home: &Path) -> Result<Option<String>, String> {
+    let name = non_empty(cli).or_else(|| non_empty(env_value)).or_else(|| default_profile(home));
+    match name {
+        None => Ok(None),
+        Some(n) if is_profile_name(&n) => Ok(Some(n)),
+        Some(n) => Err(format!("invalid profile name: {n:?}")),
+    }
+}
+
+/// The profiles on disk: (name, agent id if its env file sets one),
+/// sorted by name.
+pub fn list_profiles(home: &Path) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(porch_dir(home)) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".env").filter(|s| is_profile_name(s)) {
+                let agent = fs::read_to_string(e.path())
+                    .ok()
+                    .and_then(|t| parse_env_file(&t).get("PUCK_CHAT_AGENT_ID").cloned());
+                out.push((stem.to_string(), agent));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Env file path: `--env-file`, then `PORCH_CHAT_ENV_FILE`, then the
+/// selected profile's file, then the legacy default.
+fn resolve_env_path(cli: Option<String>, env_value: Option<String>, home: &Path, profile: Option<&str>) -> PathBuf {
     non_empty(cli)
         .or_else(|| non_empty(env_value))
         .map(PathBuf::from)
+        .or_else(|| profile.map(|p| profile_env_path(home, p)))
         .unwrap_or_else(|| home.join(".config/puck-chat/env"))
 }
 
@@ -171,7 +240,7 @@ fn resolve_agent_id(cli: Option<String>, env_value: Option<String>) -> Result<St
 }
 
 /// The CLI flag wins over `PUCK_TOKEN_FILE` (process env, then env file), so
-/// the launcher can always override whatever path is written down elsewhere.
+/// a caller can always override whatever path is written down elsewhere.
 fn resolve_token_file(
     cli: Option<PathBuf>,
     env_value: Option<String>,
@@ -185,11 +254,29 @@ fn resolve_token_file(
 impl Config {
     /// CLI overrides beat the process env, which beats the env file.
     pub fn load(ov: &Overrides) -> Result<Config, String> {
+        let home = home();
+        let profile = resolve_profile(
+            ov.profile.clone(),
+            std::env::var_os("PORCH_PROFILE").map(|v| v.to_string_lossy().into_owned()),
+            &home,
+        )?;
         let env_path = resolve_env_path(
             ov.env_file.clone(),
             std::env::var_os("PORCH_CHAT_ENV_FILE").map(|v| v.to_string_lossy().into_owned()),
-            &home(),
+            &home,
+            profile.as_deref(),
         );
+        // A named profile that does not exist is a typo, not a fallback:
+        // say so, and name what does exist.
+        if profile.is_some() && ov.env_file.is_none() && !env_path.exists() {
+            let have: Vec<String> = list_profiles(&home).into_iter().map(|(n, _)| n).collect();
+            return Err(format!(
+                "profile file {} not found (profiles in {}: {})",
+                env_path.display(),
+                porch_dir(&home).display(),
+                if have.is_empty() { "none".into() } else { have.join(", ") }
+            ));
+        }
         let file_vars = fs::read_to_string(&env_path)
             .map(|t| parse_env_file(&t))
             .unwrap_or_default();
@@ -205,19 +292,26 @@ impl Config {
         let token_file = resolve_token_file(ov.token_file.clone(), get("PUCK_TOKEN_FILE"), &env_path)?;
         let agent_id = resolve_agent_id(ov.agent_id.clone(), get("PUCK_CHAT_AGENT_ID"))?;
         let porch_conversation_id = get("PUCK_PORCH_CONVERSATION_ID").filter(|s| is_id(s));
-        let registry_file = get("PORCH_CHAT_REGISTRY").map(PathBuf::from).unwrap_or_else(|| {
-            let own = home().join(".config/porch-chat/registry.json");
-            if own.exists() {
-                own
-            } else {
-                // Migration seed: Puck Chat's own registry (ids only).
-                PathBuf::from("/srv/goodfellow/repos/puck-chat/.data/puck-chat-state.json")
+        // With a profile, state and registry are per-profile unless the
+        // profile file (or process env) says otherwise, so two residents
+        // never share a resume target. Without one, the legacy paths stand.
+        let registry_file = get("PORCH_CHAT_REGISTRY").map(PathBuf::from).unwrap_or_else(|| match &profile {
+            Some(p) => home.join(format!(".config/porch-chat/{p}/registry.json")),
+            None => {
+                let own = home.join(".config/porch-chat/registry.json");
+                if own.exists() {
+                    own
+                } else {
+                    // Migration seed: Puck Chat's own registry (ids only).
+                    PathBuf::from("/srv/goodfellow/repos/puck-chat/.data/puck-chat-state.json")
+                }
             }
         });
-        let state_file = get("PORCH_CHAT_STATE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join(".local/state/porch-chat/state.json"));
-        Ok(Config { ws_url, token_file, agent_id, porch_conversation_id, registry_file, state_file, permission_mode: get("PORCH_CHAT_PERMISSION_MODE") })
+        let state_file = get("PORCH_CHAT_STATE").map(PathBuf::from).unwrap_or_else(|| match &profile {
+            Some(p) => home.join(format!(".local/state/porch-chat/{p}/state.json")),
+            None => home.join(".local/state/porch-chat/state.json"),
+        });
+        Ok(Config { profile, ws_url, token_file, agent_id, porch_conversation_id, registry_file, state_file, permission_mode: get("PORCH_CHAT_PERMISSION_MODE") })
     }
 }
 
@@ -339,15 +433,64 @@ mod tests {
         let home = Path::new("/h");
         let flag = Some("/flag/env".to_string());
         let env = Some("/proc/env".to_string());
-        assert_eq!(resolve_env_path(flag.clone(), env.clone(), home), PathBuf::from("/flag/env"));
-        assert_eq!(resolve_env_path(None, env.clone(), home), PathBuf::from("/proc/env"));
-        assert_eq!(resolve_env_path(None, None, home), PathBuf::from("/h/.config/puck-chat/env"));
+        assert_eq!(resolve_env_path(flag.clone(), env.clone(), home, None), PathBuf::from("/flag/env"));
+        assert_eq!(resolve_env_path(None, env.clone(), home, None), PathBuf::from("/proc/env"));
+        assert_eq!(resolve_env_path(None, None, home, None), PathBuf::from("/h/.config/puck-chat/env"));
         // Empty values fall through to the next source.
-        assert_eq!(resolve_env_path(Some(" ".into()), env.clone(), home), PathBuf::from("/proc/env"));
+        assert_eq!(resolve_env_path(Some(" ".into()), env.clone(), home, None), PathBuf::from("/proc/env"));
         assert_eq!(
-            resolve_env_path(Some(String::new()), Some(String::new()), home),
+            resolve_env_path(Some(String::new()), Some(String::new()), home, None),
             PathBuf::from("/h/.config/puck-chat/env")
         );
+        // A profile beats only the legacy default, never an explicit path.
+        assert_eq!(
+            resolve_env_path(None, None, home, Some("slork")),
+            PathBuf::from("/h/.config/porch/slork.env")
+        );
+        assert_eq!(resolve_env_path(None, env.clone(), home, Some("slork")), PathBuf::from("/proc/env"));
+    }
+
+    #[test]
+    fn profile_names_and_selection() {
+        assert!(is_profile_name("puck"));
+        assert!(is_profile_name("slork-2"));
+        assert!(!is_profile_name(""));
+        assert!(!is_profile_name("."));
+        assert!(!is_profile_name(".."));
+        assert!(!is_profile_name("../puck"));
+        assert!(!is_profile_name("a/b"));
+        assert!(!is_profile_name(".hidden"));
+        let home = Path::new("/h");
+        // No config on disk at /h, so only flag and env select a profile.
+        assert_eq!(resolve_profile(None, None, home).unwrap(), None);
+        assert_eq!(resolve_profile(Some("puck".into()), None, home).unwrap(), Some("puck".into()));
+        assert_eq!(resolve_profile(None, Some("slork".into()), home).unwrap(), Some("slork".into()));
+        assert_eq!(resolve_profile(Some("puck".into()), Some("slork".into()), home).unwrap(), Some("puck".into()));
+        assert!(resolve_profile(Some("../x".into()), None, home).is_err());
+        // The flag parses, and --list-profiles is a mode flag.
+        let c = cli(&["--profile", "slork", "--list-profiles"]).unwrap();
+        assert_eq!(c.overrides.profile.as_deref(), Some("slork"));
+        assert!(c.list_profiles);
+        assert!(cli(&["--profile"]).is_err());
+    }
+
+    #[test]
+    fn profiles_on_disk() {
+        let dir = std::env::temp_dir().join(format!("porch-chat-profiles-{}", std::process::id()));
+        let home = dir.join("home");
+        let pdir = porch_dir(&home);
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(pdir.join("puck.env"), "PUCK_CHAT_AGENT_ID=agent-p\n").unwrap();
+        fs::write(pdir.join("slork.env"), "# no agent yet\n").unwrap();
+        fs::write(pdir.join("config"), "DEFAULT_PROFILE=slork\n").unwrap();
+        fs::write(pdir.join("notes.txt"), "PUCK_CHAT_AGENT_ID=agent-x\n").unwrap();
+        assert_eq!(default_profile(&home), Some("slork".into()));
+        assert_eq!(resolve_profile(None, None, &home).unwrap(), Some("slork".into()));
+        assert_eq!(
+            list_profiles(&home),
+            vec![("puck".to_string(), Some("agent-p".to_string())), ("slork".to_string(), None)]
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

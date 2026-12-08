@@ -12,20 +12,35 @@ porch-chat              # the installed break-glass binary (~/.local/bin)
 porch-chat --probe      # read-only wire check; prints shapes, never content
 ```
 
-Settings come from `~/.config/puck-chat/env` (`PUCK_APP_URL`,
-`PUCK_TOKEN_FILE`, `PUCK_CHAT_AGENT_ID`, `PUCK_PORCH_CONVERSATION_ID`).
-`--token-file <path>` overrides `PUCK_TOKEN_FILE` for that run, so a launcher
-can always supply the token path itself. `--env-file <path>` overrides the
-env file path for that run (beats `PORCH_CHAT_ENV_FILE`, then the default
-above). `--agent-id <id>` binds a different agent than the env file's
-`PUCK_CHAT_AGENT_ID`, so one shared env file can serve several residents.
-`porch-chat --help` lists every flag.
+Settings come from a profile in `~/.config/porch/`. Each profile is a
+`<name>.env` file there, in the same format as the old env file
+(`PUCK_APP_URL`, `PUCK_TOKEN_FILE`, `PUCK_CHAT_AGENT_ID`,
+`PUCK_PORCH_CONVERSATION_ID`, and optionally `PORCH_CHAT_STATE` /
+`PORCH_CHAT_REGISTRY`; without those two, state and registry are
+per-profile under `~/.local/state/porch-chat/<name>/` and
+`~/.config/porch-chat/<name>/`). Select one at launch:
+
+```sh
+porch-chat --profile slork     # or PORCH_PROFILE=slork
+porch-chat --list-profiles     # names, agent ids, and the default
+```
+
+`~/.config/porch/config` may set `DEFAULT_PROFILE=<name>`; with no
+profile selected at all, the legacy `~/.config/puck-chat/env` is read,
+exactly as before. `--token-file <path>` overrides `PUCK_TOKEN_FILE`
+for that run, so a caller can always supply the token path itself.
+`--env-file <path>` overrides the env file path for that run (beats
+`PORCH_CHAT_ENV_FILE`, then the profile/default above). `--agent-id
+<id>` binds a different agent than the env file's `PUCK_CHAT_AGENT_ID`,
+so one shared env file can serve several residents. `porch-chat --help`
+lists every flag.
 Tool approvals are automatic (DESIGN.md). Optional: `PORCH_CHAT_PERMISSION_MODE`
 (`acceptEdits`, `standard`, `strict`) opts in to a stricter session, in which
 tool-approval requests that reach the client are denied.
 
-The flake is how this repo is packaged and launched. Its launcher runs as the
-`puck` account (sudo asks from any other), which owns the settings and token.
+The flake is how this repo is packaged and launched. There is no
+launcher and no account hop: the binary runs as whoever invokes it and
+reads that user's own profiles and token files.
 
 Keys: `Enter` send · `Shift-Enter` newline (`Ctrl-J` where the terminal lacks the kitty keyboard protocol) · `Esc` stop the reply · `Tab` threads/composer ·
 `Ctrl-N` new thread (first message creates it) · `Ctrl-O` load older ·

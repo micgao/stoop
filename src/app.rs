@@ -2354,6 +2354,7 @@ mod catalog_tests {
             let script = Arc::new(Mutex::new(script));
             let lists = Arc::new(AtomicUsize::new(0));
             let cfg = Config {
+                profile: None,
                 ws_url: stub(script.clone(), lists.clone()),
                 token_file: dir.join("token"),
                 agent_id: "agent".into(),

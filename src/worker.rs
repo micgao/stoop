@@ -1554,6 +1554,7 @@ mod fake_server {
             std::fs::write(dir.join("token"), "t").unwrap();
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let cfg = Config {
+                profile: None,
                 ws_url: format!("ws://{}/ws", l.local_addr().unwrap()),
                 token_file: dir.join("token"),
                 agent_id: "agent".into(),

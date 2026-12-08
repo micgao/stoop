@@ -50,6 +50,9 @@ fn main() {
     // clap handles -h/--help (flags plus key bindings) and rejects unknown
     // flags with exit 2, before any config is read.
     let cli = <config::Cli as clap::Parser>::parse();
+    if cli.list_profiles {
+        std::process::exit(list_profiles());
+    }
     let cfg = match config::Config::load(&cli.overrides) {
         Ok(c) => c,
         Err(e) => {
@@ -167,6 +170,29 @@ fn main() {
         eprintln!("porch-chat: {e}");
         std::process::exit(1);
     }
+}
+
+/// Print the profiles in ~/.config/porch: name, agent id, and which one is
+/// the configured default. Never prints token paths' contents or tokens.
+fn list_profiles() -> i32 {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("."));
+    let profiles = config::list_profiles(&home);
+    if profiles.is_empty() {
+        println!("no profiles in {}", config::porch_dir(&home).display());
+        println!("create one as <name>.env there (same format as ~/.config/puck-chat/env),");
+        println!("and optionally set DEFAULT_PROFILE=<name> in {}/config", config::porch_dir(&home).display());
+        return 0;
+    }
+    let default = config::default_profile(&home);
+    for (name, agent) in &profiles {
+        println!(
+            "{} {} agent={}",
+            if default.as_deref() == Some(name.as_str()) { "default" } else { "       " },
+            name,
+            agent.as_deref().unwrap_or("-")
+        );
+    }
+    0
 }
 
 /// Read-only catalog check through the real Worker path: the thread list the

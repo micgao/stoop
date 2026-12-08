@@ -25,18 +25,9 @@
         # x86_64), no dynamic dependencies. The musl toolchain is nixpkgs
         # pkgsStatic (substituted from the binary cache, not built).
         porch-chat-static = mkPorchChat pkgs.pkgsStatic;
-        # What people run. The settings, token and state belong to the puck
-        # account, so anyone else is re-executed as puck (sudo asks as usual) —
-        # the same hop as the house's puck-letta. sudo drops PORCH_CHAT_*.
-        launcher = pkgs.writeShellScriptBin "porch-chat" ''
-          set -euo pipefail
-          if [ "$(id -un)" != puck ]; then
-            cd / 2>/dev/null || true
-            exec sudo -u puck -H -- ${porch-chat}/bin/porch-chat "$@"
-          fi
-          exec ${porch-chat}/bin/porch-chat "$@"
-        '';
-        default = launcher;
+        # No launcher: the binary reads its own profile from
+        # ~/.config/porch (see README), so the raw package is what runs.
+        default = porch-chat;
       });
 
       # `nix run` builds and launches the TUI. It reads ~/.config/puck-chat/env
@@ -44,7 +35,7 @@
       apps = forAll (pkgs: rec {
         porch-chat = {
           type = "app";
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.launcher}/bin/porch-chat";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.porch-chat}/bin/porch-chat";
         };
         # `nix run .#install` installs the static build to
         # ${PORCH_CHAT_BIN_DIR:-~/.local/bin}/porch-chat, keeping the previous
