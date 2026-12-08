@@ -31,7 +31,7 @@
       });
 
       # `nix run` builds and launches the TUI. It reads the selected
-      # profile in ~/.config/porch, or ~/.config/puck-chat/env with no profile.
+      # profile in ~/.config/stoop, or ~/.config/puck-chat/env with no profile.
       apps = forAll (pkgs: rec {
         stoop-chat = {
           type = "app";
