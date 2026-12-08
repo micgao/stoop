@@ -30,8 +30,8 @@
         default = porch-chat;
       });
 
-      # `nix run` builds and launches the TUI. It reads ~/.config/puck-chat/env
-      # (PUCK_APP_URL, PUCK_TOKEN_FILE, PUCK_CHAT_AGENT_ID, PUCK_PORCH_CONVERSATION_ID).
+      # `nix run` builds and launches the TUI. It reads the selected
+      # profile in ~/.config/porch, or ~/.config/puck-chat/env with no profile.
       apps = forAll (pkgs: rec {
         porch-chat = {
           type = "app";

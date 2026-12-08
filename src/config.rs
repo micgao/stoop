@@ -136,14 +136,16 @@ pub struct Overrides {
     /// Bearer-token file; beats PUCK_TOKEN_FILE.
     #[arg(long, value_name = "PATH", value_parser = parse_token_file)]
     pub token_file: Option<PathBuf>,
-    /// Env file to read; beats PORCH_CHAT_ENV_FILE and ~/.config/puck-chat/env.
+    /// Env file to read; beats PORCH_CHAT_ENV_FILE, the selected
+    /// profile's file, and the legacy ~/.config/puck-chat/env.
     #[arg(long, value_name = "PATH")]
     pub env_file: Option<String>,
     /// Agent to bind; beats PUCK_CHAT_AGENT_ID, so one env file can serve several residents.
     #[arg(long, value_name = "ID")]
     pub agent_id: Option<String>,
     /// Profile to load from ~/.config/porch/<name>.env; beats PORCH_PROFILE
-    /// and DEFAULT_PROFILE in ~/.config/porch/config.
+    /// and DEFAULT_PROFILE in ~/.config/porch/config. `none` selects no
+    /// profile (the legacy env file), overriding the default.
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
 }
@@ -187,15 +189,54 @@ pub fn default_profile(home: &Path) -> Option<String> {
     parse_env_file(&text).get("DEFAULT_PROFILE").cloned().filter(|s| is_profile_name(s))
 }
 
+/// Where a selected profile came from; an explicit env file overrides
+/// a merely-defaulted profile, but never an explicitly chosen one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ProfileSource {
+    Flag,
+    Env,
+    Default,
+}
+
 /// Profile selection: `--profile`, then `PORCH_PROFILE`, then the
-/// configured default. An invalid name from any source is an error, not
-/// a silent fall-through.
-fn resolve_profile(cli: Option<String>, env_value: Option<String>, home: &Path) -> Result<Option<String>, String> {
-    let name = non_empty(cli).or_else(|| non_empty(env_value)).or_else(|| default_profile(home));
-    match name {
-        None => Ok(None),
-        Some(n) if is_profile_name(&n) => Ok(Some(n)),
-        Some(n) => Err(format!("invalid profile name: {n:?}")),
+/// configured default. The value `none` (flag or env) selects no
+/// profile and stops the fall-through to the default. An invalid name
+/// from any source — including an invalid `DEFAULT_PROFILE` — is an
+/// error, not a silent fall-through.
+fn resolve_profile(cli: Option<String>, env_value: Option<String>, home: &Path) -> Result<(Option<String>, Option<ProfileSource>), String> {
+    for (value, source) in [(cli, ProfileSource::Flag), (env_value, ProfileSource::Env)] {
+        if let Some(n) = non_empty(value) {
+            if n == "none" {
+                return Ok((None, None));
+            }
+            if !is_profile_name(&n) {
+                return Err(format!("invalid profile name: {n:?}"));
+            }
+            return Ok((Some(n), Some(source)));
+        }
+    }
+    // Strict, unlike the listing helper: a present-but-invalid
+    // DEFAULT_PROFILE is a config error worth naming.
+    let text = fs::read_to_string(porch_dir(home).join("config")).unwrap_or_default();
+    match parse_env_file(&text).get("DEFAULT_PROFILE").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        None => Ok((None, None)),
+        Some(n) if n == "none" => Ok((None, None)),
+        Some(n) if is_profile_name(&n) => Ok((Some(n), Some(ProfileSource::Default))),
+        Some(n) => Err(format!("invalid DEFAULT_PROFILE in {}: {n:?}", porch_dir(home).join("config").display())),
+    }
+}
+
+/// A profile counts only when its file is the one actually read: an
+/// explicit env file (`--env-file` / `PORCH_CHAT_ENV_FILE`) replaces a
+/// defaulted profile entirely — its state, registry and lease paths
+/// must not follow a profile whose settings were never loaded. An
+/// explicitly chosen profile (flag or `PORCH_PROFILE`) is kept: the
+/// caller asked for that resident's state with a custom env file.
+fn effective_profile(profile: Option<String>, source: Option<ProfileSource>, explicit_env_file: bool) -> Option<String> {
+    if explicit_env_file && source == Some(ProfileSource::Default) {
+        None
+    } else {
+        profile
     }
 }
 
@@ -255,20 +296,20 @@ impl Config {
     /// CLI overrides beat the process env, which beats the env file.
     pub fn load(ov: &Overrides) -> Result<Config, String> {
         let home = home();
-        let profile = resolve_profile(
+        let env_file_var = std::env::var_os("PORCH_CHAT_ENV_FILE").map(|v| v.to_string_lossy().into_owned());
+        let explicit_env_file = non_empty(ov.env_file.clone()).is_some() || non_empty(env_file_var.clone()).is_some();
+        let (profile, source) = resolve_profile(
             ov.profile.clone(),
             std::env::var_os("PORCH_PROFILE").map(|v| v.to_string_lossy().into_owned()),
             &home,
         )?;
-        let env_path = resolve_env_path(
-            ov.env_file.clone(),
-            std::env::var_os("PORCH_CHAT_ENV_FILE").map(|v| v.to_string_lossy().into_owned()),
-            &home,
-            profile.as_deref(),
-        );
+        let profile = effective_profile(profile, source, explicit_env_file);
+        let env_path = resolve_env_path(ov.env_file.clone(), env_file_var, &home, profile.as_deref());
         // A named profile that does not exist is a typo, not a fallback:
-        // say so, and name what does exist.
-        if profile.is_some() && ov.env_file.is_none() && !env_path.exists() {
+        // say so, and name what does exist. Only when the profile's own
+        // file is the env file — an explicit env file is the caller's
+        // responsibility, as it was before profiles.
+        if profile.is_some() && !explicit_env_file && !env_path.exists() {
             let have: Vec<String> = list_profiles(&home).into_iter().map(|(n, _)| n).collect();
             return Err(format!(
                 "profile file {} not found (profiles in {}: {})",
@@ -462,11 +503,18 @@ mod tests {
         assert!(!is_profile_name(".hidden"));
         let home = Path::new("/h");
         // No config on disk at /h, so only flag and env select a profile.
-        assert_eq!(resolve_profile(None, None, home).unwrap(), None);
-        assert_eq!(resolve_profile(Some("puck".into()), None, home).unwrap(), Some("puck".into()));
-        assert_eq!(resolve_profile(None, Some("slork".into()), home).unwrap(), Some("slork".into()));
-        assert_eq!(resolve_profile(Some("puck".into()), Some("slork".into()), home).unwrap(), Some("puck".into()));
+        assert_eq!(resolve_profile(None, None, home).unwrap(), (None, None));
+        assert_eq!(resolve_profile(Some("puck".into()), None, home).unwrap(), (Some("puck".into()), Some(ProfileSource::Flag)));
+        assert_eq!(resolve_profile(None, Some("slork".into()), home).unwrap(), (Some("slork".into()), Some(ProfileSource::Env)));
+        assert_eq!(resolve_profile(Some("puck".into()), Some("slork".into()), home).unwrap(), (Some("puck".into()), Some(ProfileSource::Flag)));
         assert!(resolve_profile(Some("../x".into()), None, home).is_err());
+        // "none" opts out, and stops the fall-through to a default.
+        assert_eq!(resolve_profile(Some("none".into()), None, home).unwrap(), (None, None));
+        // An explicit env file clears a defaulted profile, never a chosen one.
+        assert_eq!(effective_profile(Some("puck".into()), Some(ProfileSource::Default), true), None);
+        assert_eq!(effective_profile(Some("puck".into()), Some(ProfileSource::Flag), true), Some("puck".into()));
+        assert_eq!(effective_profile(Some("puck".into()), Some(ProfileSource::Env), true), Some("puck".into()));
+        assert_eq!(effective_profile(Some("puck".into()), Some(ProfileSource::Default), false), Some("puck".into()));
         // The flag parses, and --list-profiles is a mode flag.
         let c = cli(&["--profile", "slork", "--list-profiles"]).unwrap();
         assert_eq!(c.overrides.profile.as_deref(), Some("slork"));
@@ -485,7 +533,12 @@ mod tests {
         fs::write(pdir.join("config"), "DEFAULT_PROFILE=slork\n").unwrap();
         fs::write(pdir.join("notes.txt"), "PUCK_CHAT_AGENT_ID=agent-x\n").unwrap();
         assert_eq!(default_profile(&home), Some("slork".into()));
-        assert_eq!(resolve_profile(None, None, &home).unwrap(), Some("slork".into()));
+        assert_eq!(resolve_profile(None, None, &home).unwrap(), (Some("slork".into()), Some(ProfileSource::Default)));
+        // An explicit "none" beats the configured default.
+        assert_eq!(resolve_profile(None, Some("none".into()), &home).unwrap(), (None, None));
+        // A present-but-invalid DEFAULT_PROFILE is an error, not a fallback.
+        fs::write(pdir.join("config"), "DEFAULT_PROFILE=../nope\n").unwrap();
+        assert!(resolve_profile(None, None, &home).unwrap_err().contains("DEFAULT_PROFILE"));
         assert_eq!(
             list_profiles(&home),
             vec![("puck".to_string(), Some("agent-p".to_string())), ("slork".to_string(), None)]
