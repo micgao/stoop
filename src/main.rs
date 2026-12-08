@@ -198,6 +198,9 @@ fn list_profiles() -> i32 {
 /// Read-only catalog check through the real Worker path: the thread list the
 /// sidebar would show (ids, pin mark, last activity; no titles or content).
 fn list(cfg: &config::Config) -> i32 {
+    if let Some(p) = &cfg.profile {
+        println!("profile={p}");
+    }
     let mut registry = state::Registry::load(&cfg.registry_file, cfg.porch_conversation_id.clone());
     registry.threads.extend(state::LocalState::load(&cfg.state_file).created_conversation_ids);
     let (cmd_tx, cmd_rx) = mpsc::channel();
